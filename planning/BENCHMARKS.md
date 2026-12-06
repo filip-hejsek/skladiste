@@ -259,8 +259,29 @@ keeps a slow mirror from holding up the end, but connections on slower
 mirrors move fewer files. Concentrating gains about 25 % when the first
 mirrors are the fastest per file and loses up to 3.6-fold when they
 aren't; a list's order doesn't say which.
-- Validation: only a few configurations chosen from the sweeps (the
-  current behaviour, the chosen default, its closest alternative), from
-  WiFi (place in the room and band recorded), ethernet (fiber, about
-  500 Mbit/s) and a server. About 1-2 GB of traffic per place. The
-  question is whether they rank as the simulation predicts.
+- Validation: `scripts/real-list.sh SERVER` picks a fixed random
+  sample of current packages from a mirror's core and extra databases
+  (default 500 of at most 300 KB, about 50 MB; `--names FILE` keeps only
+  those named, e.g. by `pacman -Qq`, kept locally), as current files are
+  all that mirrors have. `scripts/validate.sh LABEL LIST SERVER...`
+  (or `--mirrorlist F --top 5`) downloads it in rounds that interleave
+  configurations (in its header: one connection, 5 to the first server
+  as pacman does, the defaults, the defaults with `--first HOST` first,
+  and pacman itself). Results, with what each mirror served, go to
+  `tmp/validate/LABEL-DATE.txt`. About 750 MB per place with 3 rounds;
+  the question is whether the configurations rank as the simulation
+  predicts. Still to run from the direct fiber link and a server, where
+  round trips matter more than over WiFi.
+- Validated so far: WiFi 5 GHz in the container (2026-11-25; 500
+  packages of at most 300 KB, 37.9 MiB; the 5 mirrors above in
+  reflector's order, `--first mirror.it4i.cz`; 3 rounds; median and
+  range): `one` 10.23 s (9.95-12.24), `first5` 4.98 s (4.86-5.42),
+  `default` 5.29 s (4.50-5.74), `default-first` 5.70 s (5.50-6.24),
+  pacman 5.26 s (5.21-5.46). One connection is clearly slowest; the
+  parallel configurations are bandwidth-bound (about 64 Mbit/s) and
+  within WiFi's noise of each other, though `default-first` was slower
+  than pacman in all its rounds. With files this small no connection
+  switches to largest first. The slower mirrors served 15-197 files
+  each in `default`, nearly all small; in `default-first` it4i's
+  largest-first connection never moved and served 49-84 of the largest
+  files (TODO.md, moves with small-first connections).

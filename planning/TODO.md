@@ -31,8 +31,9 @@ left of that design: image records (see Images).
     connections taking the smallest first while files are small.
   - Fall back when a download is slow: sketched in WORKERS.md
     (Fallback). Now only failures move a file to another mirror.
-  - Parallel downloads: validate the defaults and moving connections on
-    real mirrors with skl itself (planning/BENCHMARKS.md, Real mirrors).
+  - Parallel downloads: validate on the direct fiber link and a server,
+    where round trips matter more than over WiFi (planning/BENCHMARKS.md,
+    Real mirrors).
   - Moves with small-first connections: a connection moves only to a
     mirror whose files end sooner (`Speed::seen`), which mixes file
     sizes when some mirrors serve the small files and others the large
