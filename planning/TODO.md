@@ -34,6 +34,9 @@ left of that design: image records (see Images).
   - Parallel downloads: validate on the direct fiber link and a server,
     where round trips matter more than over WiFi (planning/BENCHMARKS.md,
     Real mirrors).
+  - Download benchmarks: the download stage itself tracing each file's
+    start and each origin's connections, strikes and `404`s (the
+    example only sees finishes); `curl --parallel` as a baseline.
   - Moves with small-first connections: a connection moves only to a
     mirror whose files end sooner (`Speed::seen`), which mixes file
     sizes when some mirrors serve the small files and others the large

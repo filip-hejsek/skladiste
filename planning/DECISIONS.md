@@ -383,19 +383,18 @@ are in BUGS.md.
   before bandwidth (planning/BENCHMARKS.md). Rejected: one connection per
   origin with parallelism only across mirrors (no gain with a single
   server, such as a CDN or a custom repo, and mirrors further down a
-  list tend to be further away). Measured in simulation (planning/BENCHMARKS.md;
-  997 files under 1 MB, 185 MiB, 20 ms RTT, 500 Mbit/s): one connection
-  24.0 s, 2 12.1 s, 5 5.6 s, 8 4.4 s; pacman 7.1 with the same
-  `ParallelDownloads` 24.4, 21.9, 6.3-6.5 and 4.75 s. At 50 Mbit/s,
-  5 at once 33.0 s against 53.4 s over one connection. On the measured
-  fiber link more keeps paying off (8: 3.55 s, 16: 2.71 s, the transfer
-  alone 2.3 s), over WiFi 5 is within 6 % of the link; 5 stays the
-  default, as pacman's and gentler on mirrors. Mirrors at once default
-  to N: measured mirrors differ 8-fold in time per file, and the order
-  of a mirror list doesn't show it (reflector sorts by throughput), so
-  spreading is the robust choice: 3.96 s whichever mirror comes first,
-  against 3.12 s with the first two when they happen to be fastest and
-  5.18 s (2) or 14.25 s (1) when a slow one is first.
+  list tend to be further away). Measured in simulation
+  (planning/BENCHMARKS.md, Downloads at once; 1138 files under 1 MB,
+  one mirror): on fiber one connection takes 25.4 s, 5 6.3 s, 8 4.7 s
+  and 16 3.75 s (pacman 7.1 with the same `ParallelDownloads` about
+  the same); over WiFi 5 are at the link's rate. 5 stays the default,
+  as pacman's and gentler on mirrors. Mirrors at once default to N:
+  measured mirrors differ 8-fold in time per file, and the order of a
+  mirror list doesn't show it (reflector sorts by throughput), so
+  concentrating on the first mirrors gains little when they are the
+  fastest per file and loses several-fold when they aren't
+  (BENCHMARKS.md, Mirrors: 3.87 s with all five or the first two, 4.16
+  s with one; with the slowest first 4.13 s, 5.53 s and 16.9 s).
 - Connections move to mirrors that answer sooner (`Stage::move_from`),
   so the spread above finds the mirrors that are fast per file while
   downloading. The worker times each response below TLS (`http::Timing`,
@@ -416,7 +415,11 @@ are in BUGS.md.
   mostly waiting; when bodies take most of the time, a mirror's waits
   hardly matter, and moving would only shift its bandwidth. With
   largest first, slow mirrors keep their connections while the files
-  are large and move once they are small.
+  are large and move once they are small. With the calibrated mirrors
+  in simulation (BENCHMARKS.md, Mirrors), the slower ones serve 7 small
+  files each before their connections move, and whichever mirror comes
+  first, the time is within 7 % of the best choice of mirrors made in
+  advance.
   - Bounds: no connection moves from A to B once one moved from B to A,
     so noise can't make them go back and forth (under load, equal local
     test servers measured 3-13 ms where they answered in 2 ms). Moves
@@ -455,14 +458,17 @@ are in BUGS.md.
   connections end together. With largest first alone, the small files
   are left for the end, where each waits a round trip with the link
   mostly idle; taken alongside the large ones, their waits overlap the
-  large bodies. The large-first connection gets the link to itself
-  between other connections' requests, so one is enough (one alone gets
-  555 of 624 Mbit/s of `large60` on `fiber`, losing only its round trip
-  between files, which the others fill). Without switching, the two
-  kinds met at files whose size grew with the number of small-first
-  connections, and those ended alone (BUGS.md, Downloads): a sweep of N=8
-  on one mirror was best with 3-4 small-first and lost 1.2 s with 8;
-  switching made 3 to 7 the same within 0.1 s.
+  large bodies. One large-first connection is enough, and the others
+  are then free for the small files' round trips: it gets the link to
+  itself between the others' requests (one alone gets 529 Mbit/s of
+  `large60` on `fiber`, losing only its round trip between files, which
+  the others fill). With N=8, large and small files from one mirror
+  over fiber (BENCHMARKS.md, Small files first), 1 to 7 small-first
+  connections are the same within their spread (9.50-9.57 s, the bytes
+  alone taking 9.2 s), against 9.73 s with none or all 8. Without
+  switching, the two kinds met at files whose size grew with the number
+  of small-first connections, and those ended alone (BUGS.md,
+  Downloads): 3-4 of 8 were best, and 8 lost 1.2 s.
 - Mirrors: a request has a list of URLs, the same file on each mirror,
   in order of preference. The files wait in one pool, in request order
   (largest first), and each connection's thread takes the first file it

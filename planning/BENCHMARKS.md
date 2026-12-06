@@ -1,25 +1,15 @@
 # Download benchmarks
 
-How parallel downloads are measured, to choose their settings (TODO.md,
-Downloads from mirrors). Most runs use simulated mirrors: reproducible,
-independent of the internet connection, and they cost the mirrors no
-bandwidth. Real mirrors calibrate the simulation and validate its
-results.
-
-## What is decided by it
-
-The proposal: `N` parallel downloads, with a default that doesn't depend
-on the number of CPUs (`-j` stays for CPU-bound jobs). The files are
-spread over the first `N` usable mirrors with one connection each; with
-fewer mirrors than `N`, the rest go to the mirrors in use as further
-connections, up to a cap per origin. Mirrors at once and the cap per
-origin can be set on their own. To be measured: the default `N`, and
-whether more mirrors or more connections to the nearest ones do better.
+How parallel downloads are measured, and what the measurements show;
+the decisions they support are in DECISIONS.md (Downloads). Most runs
+use simulated mirrors: reproducible, independent of the internet
+connection, and they cost the mirrors no bandwidth. Real mirrors
+calibrate the simulation and validate its results.
 
 Why it matters: requests aren't pipelined, so each file costs a round
-trip to the server, and one connection per origin moves at most one file
-per round trip. With many small files, that bounds throughput long
-before bandwidth does.
+trip to the server, and one connection moves at most one file per round
+trip. With many small files, that bounds throughput long before
+bandwidth does.
 
 ## Simulated network
 
@@ -28,18 +18,14 @@ network namespace behind simulated mirrors, all under `unshare -rn`
 (no root needed: veth, bridges and netem work in a user namespace):
 
 - the namespace of the script is the router: a bridge, whose port to
-  the client is the access link shared by all mirrors (netem on both
-  directions: rate, base RTT, jitter, loss, queue size);
+  the client is the access link shared by all mirrors (rate, base RTT,
+  jitter, loss, queue);
 - one namespace per mirror: nginx on its own IP (10.77.0.11 on), with
   the mirror's extra RTT and bandwidth (netem), and optionally
   `limit_rate` (per request, and only after the first write, so it
   slows large files only), a connection limit (`503` beyond it),
   `keepalive_requests`, or `404` for every Kth file (a mirror that
   isn't in sync).
-
-`--logs DIR` keeps each mirror's access log, with nginx's connection
-number and the request's number on it, to see how a client uses its
-connections.
 
 HTB does the downlink's rate, and its queue (`--qdisc`) is a FIFO
 (`--queue` packets of 1514 bytes, counted in bytes: 1000 by default,
@@ -56,126 +42,198 @@ trip. HTTPS by default, as the handshake is part of what a new
 connection costs; the script's own CA (in `tmp/netsim/tls`) has the
 mirrors' IPs as SANs. Checked: TCP connect and TLS each take one round
 trip of the configured RTT, and two mirrors share a 20 Mbit/s downlink
-at 18.7 Mbit/s in all.
+at 18.7 Mbit/s in all. `--logs DIR` keeps each mirror's access log,
+with nginx's connection number and the request's number on it, to see
+how a client uses its connections.
 
-Network profiles (`--profile`), from the calibration below: `fiber`
-(730/720 Mbit/s, 19 ms), `router` (90 Mbit/s, 19 ms), `wifi-5ghz`
-(60 Mbit/s, 20 ms), `wifi-24ghz` (45 Mbit/s, 20 ms), `wifi-weak`
-(12 Mbit/s, 20 ms); the RTT is the whole round trip to geo, and
-uplinks other than fiber's are guesses. One connection gets 624 Mbit/s
-of `fiber` over HTTPS for a 200 MB file (643 over HTTP; the rate
-includes headers), 473-475 for 50 MB (slow start). Still to add: a server,
+Network profiles (`--profile`), from the calibration (Real mirrors):
+`fiber` (730/720 Mbit/s, 19 ms), `router` (90 Mbit/s, 19 ms),
+`wifi-5ghz` (60 Mbit/s, 20 ms), `wifi-24ghz` (45 Mbit/s, 20 ms),
+`wifi-weak` (12 Mbit/s, 20 ms); the RTT is the whole round trip to geo,
+and uplinks other than fiber's are guesses. Not yet modelled: a server,
 and the jitter and retransmissions of weak WiFi.
-
-Mirror sets: one origin; 2-5 equal mirrors; one near mirror and farther
-ones; one slow or rate-limited mirror among good ones; one that isn't
-in sync.
 
 ## Workloads
 
 Lists of sizes, which `netsim.sh files SIZES DIR` turns into sparse
-files and the list the example reads. No list of anyone's packages is
-kept in the repo.
+files, a pacman repo of them and the list the example reads.
+`scripts/workload.sh NAME` prints the benchmarks' workloads:
 
-- Upgrades: `scripts/upgrade-sizes.sh OLD_DAY NEW_DAY [NAMES]`, the
-  packages of core and extra whose version changed between two days of
-  the archive, optionally only those in NAMES (e.g. `pacman -Qq` of a
-  real system, kept locally). Unfiltered, a week (2026/11/08 to
-  2026/11/15) is 3190 packages and 29.7 GiB (median 300 KB, 2276 under
-  1 MB), far more than one system downloads.
-- Small files: a pacman cache's packages under 1 MB from 30 days
-  (`find /var/cache/pacman/pkg -mtime -30 -size -1000k`): 997 files,
-  185 MiB, median 100 KB, 10th percentile 23 KB, 90th 540 KB, most of
-  them Haskell rebuilds. Not a whole upgrade (no large files), but the
-  case where round trips dominate: at 25 ms RTT about 25 s over one
-  connection, against 3 s of transfer at 500 Mbit/s.
-- End to end: the 42 packages of `build --fetch filesystem bash
-  coreutils` from the snapshot, which includes the overlap of
-  downloading and importing.
+- `small`: the packages under 1 MB of a week's upgrade, every other one
+  by size: 1138 files, 243 MiB, median 123 KB. The case where round
+  trips dominate: at 19 ms, 22 s of round trips over one connection
+  against 2.8 s of transfer on `fiber`.
+- `mixed`: the packages under 60 MB of that week, every tenth by size:
+  311 files, 770 MiB, 84 over 1 MB. Large and small files at once, as
+  in an upgrade.
+- `medium`, 300 files of 1-2 MB, and `large60`, 60 of 8 MB: where
+  bodies take most of a file's time.
+- `COUNTxSIZE+...`, e.g. 300 files of 20 KB and a large one.
+
+The week is `scripts/workloads/week.sizes`, from
+`scripts/upgrade-sizes.sh 2026/11/08 2026/11/15`: the packages of core
+and extra whose version changed between two days of the archive (3190
+packages, 29.7 GiB, far more than one system downloads). Given a file
+of names (e.g. `pacman -Qq` of a real system, kept locally, as no list
+of anyone's packages is kept in the repo), it counts only those.
+
+End to end, with importing: the 42 packages of `build --fetch
+filesystem bash coreutils` from the test mirror's snapshot (CLAUDE.md).
+
+## Running them
 
 `examples/download.rs` downloads a list from the mirrors given through
-`download_all`, largest first as skl does, into sinks that only count,
-so a sweep measures the network and not importing. It prints the time,
-and files, bytes and the last finish per origin; `--trace FILE` writes
-each file's finish time, size and origin. `-n`, `--mirrors-at-once` and
-`--connections-per-server` are skl's options of the same names.
+`download_all`, as skl does, into sinks that only count, so it measures
+the network and not importing. It prints the time, and files, bytes
+and the last finish per origin; `--trace FILE` writes each file's
+finish time, size, origin and the worker's wait for its response.
+`-n`, `--mirrors-at-once` and `--connections-per-server` are skl's
+options of the same names, and `--small` sets `Parallel::small`.
 
-## Instrumentation
+pacman as a comparison: `scripts/pacman-bench.sh DIR N`, run in
+`netsim.sh`, times `pacman -Sw` of a workload's repo with
+`ParallelDownloads = N`, a database and cache of its own, as root of
+the user namespace without download user and sandbox, and the netsim CA
+bind-mounted over the system's bundle. Its time includes checking the
+SHA-256 after the downloads. pacman takes each file from the first
+server that has it, so its parallel downloads are connections to one
+origin.
 
-Still to do: the download stage itself tracing each file's start and
-each origin's connections, strikes and `404`s (the example only sees
-finishes). Baseline: `curl --parallel --parallel-max N` on the same
-URLs.
+`scripts/bench.sh TABLE` runs a table below, defined in
+`scripts/bench/TABLE.sh`: the workload, and each configuration's netsim
+options and example options (or pacman's). It runs every configuration
+once per round, interleaved, each in a netsim of its own, and gives the
+median and range of each over the rounds, also of the files each mirror
+served and what the table adds (in `tmp/bench/TABLE-DATE/results.txt`,
+with each run's output and trace). Build the example first (`cargo
+build --release --example download`). A table's numbers change with the
+machine (those below: a Ryzen 7 4700U), so compare within one run of
+it.
 
-pacman as a comparison: `netsim.sh files` also writes a pacman repo of
-the files (`f/netsim.db`, with their SHA-256), and
-`scripts/pacman-bench.sh DIR N`, run in `netsim.sh`, times `pacman -Sw`
-of all of them with `ParallelDownloads = N`, a database and cache of
-its own, root of the user namespace without download user and sandbox,
-and the netsim CA bind-mounted over the system's bundle. Its time
-includes checking the SHA-256 after the downloads. pacman takes each
-file from the first server that has it, so its parallel downloads are
-connections to one origin.
+## Results
 
-## Sweeps
+Simulated, measured on 2026-12-06 at the commit that added these
+tables (3 rounds unless said otherwise; medians, with the range where
+it matters). Each heading names its table.
 
-`N` = 1, 2, 3, 5, 8; for a given `N`, its split into mirrors and
-connections per origin (for 4: 4×1, 2×2, 1×4); one connection per
-origin (the scheduling before `--parallel-downloads`) as baseline. Each configuration about 5 times, interleaved with the
-others; median and range are recorded, with the decision, in
-DECISIONS.md.
+### Downloads at once (`connections`)
 
-First check of the setup (one run each, one connection per origin): the small
-files at 20 ms RTT and 500 Mbit/s take 24.0 s from one mirror with
-`-j1` and 12.05 s from two equal mirrors with `-j2`, as the round trips
-predict.
+`small` from one mirror, against skl's `-n` and pacman 7.1's
+`ParallelDownloads`:
 
-Against pacman 7.1 (3 rounds, interleaved; the small files, 20 ms
-RTT; skl with one connection per origin, as before
-`--parallel-downloads`):
+| profile     | `-n` 1  | 2      | 3     | 5      | 8      | 12     | 16     | pacman 5, 8, 16       |
+|-------------|---------|--------|-------|--------|--------|--------|--------|-----------------------|
+| `fiber`     | 25.4 s  | 13.1 s | 9.5 s | 6.3 s  | 4.7 s  | 4.1 s  | 3.75 s | 6.7, 4.9, 3.7 s       |
+| `wifi-5ghz` | 58.3 s  | 42.5 s |       | 36.1 s |        |        |        | 36.6 s                |
+| `wifi-weak` | 197.6 s |        |       | 178.6 s |       |        |        |                       |
 
-| link     | mirrors | skl              | pacman `ParallelDownloads`               |
-|----------|---------|------------------|------------------------------------------|
-| 500 Mbit | 1       | `-j1` 23.9-24.0 s | 1: 24.4-24.5 s, 2: 21.7-22.0 s, 5: 6.3-6.5 s, 8: 4.74-4.75 s |
-| 500 Mbit | 2       | `-j2` 12.1 s      | 5: 6.3-6.4 s                              |
-| 50 Mbit  | 1       | `-j1` 53.4 s      | 5: 33.3 s (46.6 Mbit/s)                   |
+The bytes alone take about 3 s on `fiber`, 36 s on `wifi-5ghz` and
+170 s on `wifi-weak`. On fiber, more connections keep paying off up to
+16 (5 to 8 saves 24 %, 8 to 16 another 21 %); over WiFi 5 are at the
+link's rate, and 2 within 20 % of it. pacman's connections do about as
+well as skl's (its time also includes checking the files' SHA-256).
 
-Over one connection both pay a round trip per file. pacman takes all
-files from the first server, so a second mirror doesn't change its
-time. At 50 Mbit/s its 5 connections almost fill the link, while skl
-loses about 20 s to round trips. pacman with 2 is barely faster than with
-1: its access log shows each of the two connections making a request
-per two round trips for the first 12 s (about 23 a second each), and
-then one going on alone; from 3 on (10.5 s with 3, 7.7 s with 4) it
-uses all its connections evenly.
+### Link sharing and queueing (`sharing`, `queueing`)
 
-With `--parallel-downloads N` (3 rounds; same files and network):
+What a model of scheduling may assume. Throughput against connections,
+files of equal size from one mirror (`large60` on `fiber`, 24 files of
+4 MB on `wifi-5ghz`), Mbit/s:
 
-| link     | mirrors | skl `-n N`                                       | pacman, same N |
-|----------|---------|--------------------------------------------------|----------------|
-| 500 Mbit | 1       | 1: 24.0 s, 2: 12.1 s, 5: 5.61-5.63 s, 8: 4.42-4.44 s | 24.4, 21.9, 6.3-6.5, 4.75 s |
-| 500 Mbit | 2       | 2: 12.1 s (1+1), 5: 5.62-5.63 s (3+2)            | 5: 6.3-6.4 s   |
-| 50 Mbit  | 1       | 5: 32.95-32.96 s (47.1 Mbit/s)                   | 33.3 s         |
+| link, queue           | N=1  | 2    | 3    | 5    | 8    |
+|-----------------------|------|------|------|------|------|
+| `fiber`, FIFO         | 529 (502-534) | 602 (593-622) | 648 (637-663) | 661 | 661 (646-667) |
+| `fiber`, fq_codel     | 556  | 617  | 636  | 648  | 628  |
+| `wifi-5ghz`, FIFO     | 54.6 | 56.6 | 56.6 | 56.7 | 56.7 |
+| `wifi-5ghz`, fq_codel | 54.0 | 55.7 | 56.2 | 56.5 | 56.6 |
 
-Equal mirrors at the same RTT make no difference to the time, as
-expected; the split (3 and 2 connections, about 200 requests each) is
-from the access logs. Up to 5, time falls with N about as round trips
-predict; from 5 to 8 it gains less, as transfer (3 s at 500 Mbit/s)
-starts to dominate.
+One connection loses the round trip between its files (60 of about
+20 ms of 7 s on `fiber`, 24 of 14 s on WiFi); from 3 on, the
+connections fill the link between them. fq_codel holds its queue at
+5 ms, under the bandwidth-delay product of `fiber` (1.7 MB), which
+costs 2-5 % from 3 connections on.
 
-On the calibrated profiles (2 rounds, within 0.2 s; the small files,
-one mirror):
+The wait for a response (from the request to its first bytes, as the
+worker measures it) of 300 files of 20 KB over one connection, alone
+and while 1 or 4 others download large files (200 MB or 4×50 MB on
+`fiber`, 40 MB or 4×10 MB on `wifi-5ghz`; `--small 1`; the waits of
+files that ended from 0.5 s until the large ones did), ms:
 
-| profile     | skl `-n`: 1 | 2      | 3     | 5      | 8      | 12     | 16     | pacman 5, 8, 16       |
-|-------------|-------------|--------|-------|--------|--------|--------|--------|-----------------------|
-| `fiber`     | 22.0 s      | 11.1 s | 7.5 s | 4.8 s  | 3.55 s | 2.97 s | 2.71 s | 5.5-5.7, 3.9, 3.0 s   |
-| `wifi-5ghz` | 47.9 s      | 31.1 s |       | 27.6 s |        |        |        | 28.0 s                |
-| `wifi-weak` | 156.9 s     |        |       | 136.1 s |       |        |        |                       |
+| link, queue           | alone, median | next to 1: p10, median, p90 | next to 4          |
+|-----------------------|---------------|-----------------------------|--------------------|
+| `fiber`, FIFO         | 19.5 | 19.7, 20.2, 20.9    | 19.3, 19.6, 32.9   |
+| `fiber`, fq_codel     | 19.5 | 19.4, 19.7, 20.0    | 19.3, 19.4, 19.7   |
+| `wifi-5ghz`, FIFO     | 20.5 | 105, 166, 192       | 83, 129, 165       |
+| `wifi-5ghz`, fq_codel | 20.5 | 20.4, 20.7, 21.2    | 20.4, 20.5, 20.8   |
 
-The transfer alone takes about 2.3 s on `fiber`, 26 s on `wifi-5ghz`
-and 130 s on `wifi-weak`. On fiber, more connections keep paying off
-up to about 8 (5 to 8 saves 27 %, 8 to 16 another 24 %); over WiFi 2
-already come within 20 % of the link, and 5 within 6 %.
+Behind the FIFO on WiFi (200 ms of queue at 60 Mbit/s) a large download
+fills the queue, and every request waits behind it: 5-8 times the round
+trip. On `fiber` its 16 ms stay mostly empty, filling at times with 4
+large downloads. fq_codel keeps a sparse flow ahead of the queue, so
+the waits stay at the round trip. The whole runs: next to 1 large file,
+8.86 s behind the FIFO against 7.23 s behind fq_codel on WiFi (the
+large file alone takes about 5.6 s there), 4.45 s against 4.36 s on
+`fiber`; the small files alone take 6.1 s on `fiber` and 7.1 s on WiFi.
+
+### Mirrors (`mirrors`)
+
+The five calibrated mirrors (Real mirrors): the direct fiber link at
+6 ms, each mirror adding the rest of its time per request on a kept
+connection (it4i's server time as round trip), in reflector's order
+(purring, n-ix, it4i, foxmire, 23m) and with it4i, the slowest per
+file, first. `small`, against mirrors at once:
+
+| mirrors at once | N=5, reflector's order | N=5, it4i first | N=8, reflector's order |
+|-----------------|------------------------|-----------------|------------------------|
+| N (default)     | 3.87 s                 | 4.13 s          | 3.42 s                 |
+| 2               | 3.87 s (3.74-3.91)     | 5.53 s          | 3.38 s                 |
+| 1               | 4.16 s                 | 16.86 s         | 3.55 s                 |
+
+With all five, connections move: it4i, foxmire and 23m serve 7 files
+each, and n-ix (about 700 files) and purring (about 400) the rest.
+Whichever mirror comes first, that is within 7 % of the best choice of
+mirrors made in advance, which loses 4-fold when a slow mirror is
+first. Other workloads, N=5, reflector's order and it4i first: `mixed`
+9.41 s and 9.88 s (9.79-12.86), `medium` 5.71 s (5.44-5.79) and 5.54
+s, `large60` 6.00 s and 5.94 s (5.66-6.16), all near the link's rate;
+with the larger files, connections stay on more mirrors (in `medium`
+foxmire and 23m serve 60-95 files each, it4i 12). `small` over a
+60 Mbit/s link (`--down 60mbit --rtt 7`): 35.9 s and 36.0 s, the link's
+rate, with files spread over all five.
+
+### Small files first (`small-first`, `breakdown`)
+
+`mixed` from one mirror over `fiber`, N=8, against `--small K` (5
+rounds):
+
+| K | 0      | 1      | 2      | 3      | 4      | 5      | 6      | 7      | 8      |
+|---|--------|--------|--------|--------|--------|--------|--------|--------|--------|
+|   | 9.73 s | 9.52 s | 9.50 s | 9.51 s | 9.55 s | 9.51 s | 9.52 s | 9.57 s | 9.73 s |
+
+The ranges are within 0.1 s except single slow runs with K=5 to 7
+(9.90-10.18 s); the bytes alone take 9.2 s at the 704 Mbit/s the link
+peaks at. Where the time goes (`breakdown`: the client's received
+bytes sampled every 2 ms by `scripts/sample-link.py`, the mirror's
+access log, `scripts/breakdown.py`; time lost = a span's length less
+its bytes at the peak rate; the end runs from the first connection
+being done):
+
+| K | lost: first second | middle | end               | end's length |
+|---|--------------------|--------|-------------------|--------------|
+| 0 | 0.07 s             | 0.28 s | 0.01 s            | 0.02 s       |
+| 3 | 0.08               | 0.05   | 0.00 (0-0.12)     | 0.04         |
+| 5 | 0.10               | 0.04   | 0.00 (0-0.02)     | 0.05         |
+| 7 | 0.13               | 0.06   | 0.11 (0.03-0.20)  | 0.15         |
+| 8 | 0.33               | 0.04   | 0.00              | 0.07         |
+
+With largest first alone (K=0), the small files come last, where each
+waits a round trip with the link mostly idle: 0.28 s lost. With all
+small first (K=8), the first second is lost to the small files' waits
+before a large file fills the link. In between, the small files' waits
+overlap the large bodies, and once the connections switch to largest
+first, they end together; the end costs more only when the one
+large-first connection still has a large file (K=7). The mirror's
+sockets are sampled too (`ss -ti` every 20 ms, in each run's `ss`):
+their congestion windows show how the connections share the link.
 
 ## Real mirrors
 
@@ -192,12 +250,11 @@ already come within 20 % of the link, and 5 within 6 %.
   mirror list).
 - pasta: the container reaches the internet through pasta. TCP connect
   takes a real round trip (about 23-26 ms to geo over WiFi), so pasta
-  doesn't complete handshakes locally; its effect on throughput is
-  unknown. On ethernet, `calibrate.sh` on the host and in the
-  container; if they differ beyond noise, validation runs on the
-  host or the server instead.
-- Calibration done so far (2026-11-22, the host, geo only, 10 samples
-  each; medians):
+  doesn't complete handshakes locally. On the direct link, geo with
+  50 MB gave 604 and 496 Mbit/s in the container against 619 and 510 on
+  the host, and the same handshake and request times to the
+  millisecond; so the container is fine for benchmarks.
+- Places (2026-11-22, the host, geo only, 10 samples each; medians):
 
   | place                        | request on a kept connection | TCP, TLS | 10 MB alone, 4 at once |
   |------------------------------|------------|----------|-----------------|
@@ -234,9 +291,6 @@ already come within 20 % of the link, and 5 within 6 %.
   throughput) doesn't show it: it4i is 10 ms away but takes about
   55 ms to answer each request. n-ix is slow to set up a connection and
   the fastest over a kept one.
-- pasta: in the container on the same link, geo with 50 MB gave 604
-  and 496 Mbit/s (host 619 and 510), and the same handshake and request
-  times to the millisecond; so the container is fine for benchmarks.
 - Servers: an Oracle cloud VM is 1.2 ms from geo but gets 51 Mbit/s
   alone and 49 with 4 at once (a cap of the VM, apparently), with
   TLS handshakes of 100-200 ms. An Anthropic cloud environment reaches
@@ -244,21 +298,6 @@ already come within 20 % of the link, and 5 within 6 %.
   on a kept connection, 106 Mbit/s over one connection and 308 with 4,
   where parallel downloads matter most.
 
-Spreading over mirrors, simulated with these six (the fiber link at
-6 ms, each mirror adding the rest of its request time; it4i's server
-time as round trip; the small files; 2 rounds within 0.03 s):
-
-| mirrors at once | N=5, reflector's order | N=5, it4i first | N=8, reflector's order |
-|-----------------|------------------------|-----------------|------------------------|
-| N (default)     | 3.96 s                 | 3.97 s          | 3.05 s                 |
-| 2               | 3.12 s                 | 5.18 s          | 2.63 s                 |
-| 1               | 3.20 s                 | 14.25 s         | 2.68 s                 |
-
-With all five in use, it4i took 47 of the 997 files: the shared pool
-keeps a slow mirror from holding up the end, but connections on slower
-mirrors move fewer files. Concentrating gains about 25 % when the first
-mirrors are the fastest per file and loses up to 3.6-fold when they
-aren't; a list's order doesn't say which.
 - Validation: `scripts/real-list.sh SERVER` picks a fixed random
   sample of current packages from a mirror's core and extra databases
   (default 500 of at most 300 KB, about 50 MB; `--names FILE` keeps only

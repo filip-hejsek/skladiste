@@ -10,6 +10,8 @@
 #   NETSIM_MIRRORS  the mirrors' base URLs, separated by spaces, in the
 #                   order of the --mirror options
 #   SKL_CA_CERTS    the CA that signed the mirrors' certificate
+#   NETSIM_MIRROR_PIDS  a process in each mirror's network namespace, in
+#                   the same order, e.g. for `nsenter --net=/proc/PID/ns/net`
 # and removes the namespaces when it exits. Options:
 #   --profile NAME  rates and RTT of a measured place (calibrate.sh; see
 #                   planning/BENCHMARKS.md), which later options override.
@@ -367,7 +369,7 @@ simulate() {
 	local client_mac
 	client_mac=$(mac "$client" cl1)
 
-	local urls=() i=0 spec kv key value
+	local urls=() pids=() i=0 spec kv key value
 	for spec in "${mirrors[@]}"; do
 		i=$((i + 1))
 		local m_rtt=0 m_rate='' req_rate='' max_conns='' keepalive='' missing=''
@@ -391,6 +393,7 @@ simulate() {
 		mkdir -p "$dir/temp"
 		holder
 		mirror=$held
+		pids+=("$mirror")
 		ip link add name "m${i}a" type veth peer name "m${i}b" netns "$mirror"
 		ip link set "m${i}a" master br0 up
 		in_ns "$mirror" ip link set lo up
@@ -416,7 +419,8 @@ simulate() {
 	done
 
 	local status=0
-	in_ns "$client" env NETSIM_MIRRORS="${urls[*]}" SKL_CA_CERTS="$state/tls/ca.pem" "$@" ||
+	in_ns "$client" env NETSIM_MIRRORS="${urls[*]}" NETSIM_MIRROR_PIDS="${pids[*]}" \
+		SKL_CA_CERTS="$state/tls/ca.pem" "$@" ||
 		status=$?
 	exit "$status"
 }
