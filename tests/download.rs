@@ -958,6 +958,52 @@ fn strikes_count_for_all_connections_to_a_server() {
     assert!((3..=5).contains(&silent), "{silent}");
 }
 
+/// A server of `/small/NAME`, which is NAME, that takes `delay` to answer
+/// each request.
+fn serve_slow(delay: Duration) -> Server {
+    serve(move |req| {
+        std::thread::sleep(delay);
+        let name = req.path.strip_prefix("/small/").unwrap_or("");
+        ok(name.as_bytes())
+    })
+}
+
+#[test]
+fn connections_move_to_a_faster_mirror() {
+    // The connections start spread over both, 2 each; once both are
+    // measured, one to the slow one moves to the fast one, which moves
+    // may bring to 3 of the 4.
+    let (slow, fast) = (
+        serve_slow(Duration::from_millis(20)),
+        serve_slow(Duration::from_millis(2)),
+    );
+    let mirrors = [&*slow.base, &*fast.base];
+    let requests: Vec<_> = (0..400)
+        .map(|i| on(&mirrors, &format!("/small/{i}")))
+        .collect();
+    let bodies = download_mirrored_with(&workers_with(4, 2, 4), &requests).unwrap();
+    check_small(&bodies, &[&slow, &fast]);
+    assert_eq!((slow.connections(), fast.connections()), (2, 3));
+    let from_slow = slow.requests().len();
+    assert!(from_slow < 60, "{from_slow} of 400 from the slow mirror");
+
+    // Equal mirrors keep their connections, unless load on the machine
+    // makes one look slower; even then connections move only one way, so
+    // at most the 2 of one mirror move.
+    let (a, b) = (
+        serve_slow(Duration::from_millis(2)),
+        serve_slow(Duration::from_millis(2)),
+    );
+    let mirrors = [&*a.base, &*b.base];
+    let requests: Vec<_> = (0..400)
+        .map(|i| on(&mirrors, &format!("/small/{i}")))
+        .collect();
+    let bodies = download_mirrored_with(&workers_with(4, 2, 4), &requests).unwrap();
+    check_small(&bodies, &[&a, &b]);
+    let (a, b) = (a.connections(), b.connections());
+    assert!(a >= 2 && b >= 2 && a + b <= 6, "{a} and {b} connections");
+}
+
 #[test]
 fn falls_back_to_another_mirror() {
     // Of two mirrors, one has only some of the files.

@@ -395,6 +395,57 @@ are in BUGS.md.
   spreading is the robust choice: 3.96 s whichever mirror comes first,
   against 3.12 s with the first two when they happen to be fastest and
   5.18 s (2) or 14.25 s (1) when a slow one is first.
+- Connections move to mirrors that answer sooner (`Stage::move_from`),
+  so the spread above finds the mirrors that are fast per file while
+  downloading. The worker times each response below TLS (`http::Timing`,
+  sent with its end): the wait from sending the request to its first
+  bytes (a round trip and the server's answer). A mirror's wait is the
+  least of its last 10, since queueing on the way is in every mirror's
+  waits alike and isn't saved by moving (averages let large files
+  queued on fiber draw connections away from the fastest mirror). The
+  supervisor measures, as running averages, each mirror's setup (until
+  a new connection's first file starts) and the time from one file's
+  end to the next as it sees them: the time a file takes there. When a
+  connection is about to take a file from the pool, it ends instead if,
+  of the mirrors with room whose files end sooner, the one that waits
+  least saves at least 1 ms and 20 % of a file's time where the
+  connection is, and the files left per connection repay the new
+  connection twice over; its place there is reserved, so the
+  coordinator starts the new thread there. Moving pays when files take
+  mostly waiting; when bodies take most of the time, a mirror's waits
+  hardly matter, and moving would only shift its bandwidth. With
+  largest first, slow mirrors keep their connections while the files
+  are large and move once they are small.
+  - Bounds: no connection moves from A to B once one moved from B to A,
+    so noise can't make them go back and forth (under load, equal local
+    test servers measured 3-13 ms where they answered in 2 ms). Moves
+    bring a mirror to at most half the downloads at once and one more
+    (3 of 5, 5 of 8), so one mirror doesn't get every download: on WiFi,
+    where moving gains nothing, they had all gone to one. A move is no
+    strike.
+  - Trust: the waits are what a worker says, and a worker that its
+    server took over could say its mirror is fast to draw connections
+    to it. So the target's files must also end sooner as the supervisor
+    sees them; content is checked as always.
+  - The waits are measured in the worker since the supervisor's times
+    are those at which it reads the worker's messages: a start is
+    buffered with the body, so for files under 64 KiB the supervisor
+    sees it with the end.
+  - Rejected: the time per byte, for the next files' time (the mean
+    size left is biased with largest first, and small bodies' times are
+    noise); comparing waits by a factor alone (it moves for 15 ms less
+    waiting on files of 10 s, and shifts bandwidth between mirrors
+    without gain). Choosing mirrors before downloading, by their order
+    or by probing each: the order doesn't say which is fast per file,
+    and probes cost round trips the downloads measure anyway. Moving
+    only while the link is idle part of the time, so that a full link
+    (where shorter waits gain nothing) doesn't draw moves, estimated
+    from each connection's share of time without a body arriving: the
+    bound (1 - sum of busy shares) blocked moves on fiber while the
+    largest files went first, and on a full 60 Mbit/s link came out
+    under 1, since a body's time misses its first packet, most of a
+    small file. What holds moves back on a full link is that a shared
+    queue adds the same to every mirror's wait.
 - Mirrors: a request has a list of URLs, the same file on each mirror,
   in order of preference. The files wait in one pool, in request order
   (largest first), and each connection's thread takes the first file it

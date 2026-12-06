@@ -43,7 +43,8 @@ struct Args {
     #[arg(long, env = "SKL_CA_CERTS", value_name = "FILE")]
     ca_certs: Option<PathBuf>,
     /// Write a line for each file when it is done: seconds since the
-    /// start, size, origin and path.
+    /// start, size, origin, path, and the wait for its response in
+    /// milliseconds (`-` if the worker didn't measure one).
     #[arg(long, value_name = "FILE")]
     trace: Option<PathBuf>,
     /// Lines of "SIZE PATH", such as `netsim.sh files` writes. Downloaded
@@ -75,6 +76,7 @@ struct Done {
     at: Duration,
     index: usize,
     origin: String,
+    wait: Option<Duration>,
 }
 
 fn run(args: Args) -> Result<()> {
@@ -139,7 +141,13 @@ fn run(args: Args) -> Result<()> {
                 files[index].0
             );
             let origin = downloaded.url.origin.to_string();
-            done.lock().unwrap().push(Done { at, index, origin });
+            let wait = downloaded.wait;
+            done.lock().unwrap().push(Done {
+                at,
+                index,
+                origin,
+                wait,
+            });
             Ok(())
         },
     )?;
@@ -178,7 +186,15 @@ fn run(args: Args) -> Result<()> {
         );
         for d in &done {
             let (size, file) = &files[d.index];
-            writeln!(out, "{:.4} {size} {} {file}", d.at.as_secs_f64(), d.origin)?;
+            let wait = d
+                .wait
+                .map_or_else(|| "-".into(), |w| format!("{:.2}", w.as_secs_f64() * 1e3));
+            writeln!(
+                out,
+                "{:.4} {size} {} {file} {wait}",
+                d.at.as_secs_f64(),
+                d.origin
+            )?;
         }
         out.flush()?;
     }

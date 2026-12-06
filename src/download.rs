@@ -35,14 +35,14 @@ use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, sync_channel};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use rustls::pki_types::CertificateDer;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::http::{self, End, Origin, Resume, Start, Url};
+use crate::http::{self, End, Origin, Resume, Start, Timing, Url};
 use crate::jobs::{both, par_map_iter};
 use crate::worker::{
     self, BUF_SIZE, CHUNK, DONE, ERROR, MAX_CHUNK, MAX_ERROR, WorkerError, Workers, read_error,
@@ -204,6 +204,10 @@ pub struct Downloaded {
     /// The server still has the version [`Request::unless`] named, so
     /// there is no body, and nothing else here applies.
     pub not_modified: bool,
+    /// From sending the last request for it to the first bytes of the
+    /// response, as the worker measured it ([`Timing::wait`]). Untrusted:
+    /// for information only.
+    pub wait: Option<Duration>,
 }
 
 /// A file being downloaded, on the supervisor's side.
@@ -368,6 +372,7 @@ impl<S: Sink> Job<S> {
             etag: self.etag,
             validator: self.validator,
             not_modified: false,
+            wait: None,
         };
         Ok((self.index, self.sink, downloaded))
     }
@@ -385,6 +390,7 @@ impl<S: Sink> Job<S> {
             etag: None,
             validator: None,
             not_modified: true,
+            wait: None,
         };
         Ok((self.index, self.sink, downloaded))
     }
@@ -437,6 +443,15 @@ struct Mirror {
     origin: Origin,
     /// Threads that serve it now, each over a connection of its own.
     threads: usize,
+    /// Threads to start for it, for connections that moved here from
+    /// slower mirrors.
+    incoming: usize,
+    /// How fast it serves files, measured in this run.
+    speed: Speed,
+    /// Mirrors that connections moved to from this one. None moves back
+    /// from those, so that noise in the measurements can't make
+    /// connections move back and forth.
+    moved_to: Vec<usize>,
     /// Connections that ended without progress, in this run. Not reset by
     /// connections that get somewhere in between.
     strikes: u32,
@@ -445,6 +460,118 @@ struct Mirror {
     /// Why, until a file that no mirror is left for takes it for its
     /// error.
     why: Option<anyhow::Error>,
+}
+
+/// A running average of a mirror's measurements (an exponentially
+/// weighted moving average, so that it follows changes).
+#[derive(Clone, Copy, Debug, Default)]
+struct Average {
+    value: f64,
+    samples: u32,
+}
+
+impl Average {
+    /// Weight of a new sample.
+    const WEIGHT: f64 = 0.25;
+
+    fn add(&mut self, sample: f64) {
+        self.value = match self.samples {
+            0 => sample,
+            _ => self.value + (sample - self.value) * Self::WEIGHT,
+        };
+        self.samples = self.samples.saturating_add(1);
+    }
+}
+
+/// The least of a mirror's last [`Least::LEN`] measurements: of waits,
+/// the part without queueing, which is in every mirror's waits alike.
+#[derive(Clone, Copy, Debug, Default)]
+struct Least {
+    recent: [f64; Least::LEN],
+    samples: u32,
+}
+
+impl Least {
+    const LEN: usize = 10;
+
+    fn add(&mut self, sample: f64) {
+        self.recent[self.samples as usize % Self::LEN] = sample;
+        self.samples = self.samples.saturating_add(1);
+    }
+
+    fn value(&self) -> f64 {
+        let n = (self.samples as usize).min(Self::LEN);
+        self.recent[..n]
+            .iter()
+            .copied()
+            .fold(f64::INFINITY, f64::min)
+    }
+}
+
+/// Samples of each kind before a mirror's speed is taken as known.
+const MIN_SAMPLES: u32 = 5;
+
+/// A connection moves only if it saves at least this share of the time
+/// a file takes where it is: moving pays when files take mostly waiting,
+/// and not when their bodies take most of the time (a mirror's waits
+/// then hardly matter, and moving would only shift its bandwidth).
+const MOVE_SHARE: f64 = 0.2;
+
+/// Nor if it saves less than this, in seconds: differences that small
+/// are noise, and don't repay a new connection.
+const MOVE_MIN_GAIN: f64 = 0.001;
+
+/// How fast a mirror serves files, in seconds, over its kept connections.
+#[derive(Clone, Copy, Debug, Default)]
+struct Speed {
+    /// From sending a request to the first bytes of its response
+    /// ([`Timing::wait`]): a round trip, and the server's time to answer.
+    /// What a move saves: the gap between files over a connection is
+    /// this and the worker's time to send the next request, which is the
+    /// same on any mirror. The least of the recent ones, since time in
+    /// queues on the way (behind other connections' bodies) is in every
+    /// mirror's waits and isn't saved by moving: while large files
+    /// queued on a fast link, averages of mirrors 8 and 9.5 ms away
+    /// measured 12-26 ms.
+    wait: Least,
+    /// From the end of a file to the end of the next one over a
+    /// connection, as the supervisor sees them: the time a file takes,
+    /// of the recent ones. The wait is what workers say, which a worker
+    /// that a server took over could make up; this isn't, so a mirror
+    /// must also be faster by it to have connections move to it.
+    seen: Average,
+    /// From opening a connection to the start of its first file.
+    setup: Average,
+}
+
+impl Speed {
+    fn known(&self) -> bool {
+        self.wait.samples >= MIN_SAMPLES
+            && self.seen.samples >= MIN_SAMPLES
+            && self.setup.samples >= 1
+    }
+
+    /// Add what a worker measured of a file, and `seen`, the time since
+    /// the last file's end over the connection, if there was one.
+    fn add(&mut self, timing: Option<Timing>, seen: Option<Duration>) {
+        if let Some(seen) = seen {
+            self.seen.add(seen.as_secs_f64());
+        }
+        if let Some(timing) = timing {
+            self.wait.add(timing.wait.as_secs_f64());
+        }
+    }
+}
+
+/// Whether a connection should move from a mirror where it waits `here`
+/// seconds for each file and a file takes `per_file` to one where it
+/// waits `there`, with `setup` seconds to open a connection, while
+/// `left` files are left for each connection: if the wait it saves is a
+/// good share of a file's time ([`MOVE_SHARE`]), and the files left
+/// repay the new connection twice over.
+fn worth_moving(here: f64, there: f64, per_file: f64, setup: f64, left: f64) -> bool {
+    let saved = here - there;
+    saved > MOVE_MIN_GAIN && saved >= MOVE_SHARE * per_file && left * saved > 2.0 * setup
 }
 
 /// The download stage's state, shared by its threads.
@@ -556,23 +683,110 @@ impl<S: Sink> Stage<S> {
     /// [`Parallel::per_origin`] threads, the one with fewest, and of
     /// those, the one that the first file wanting one prefers. So threads
     /// are spread over the mirrors before any gets a second one.
+    ///
+    /// Threads reserved by [`Stage::move_from`] come first.
     fn next_start(&mut self) -> Option<(usize, Job<S>)> {
+        for m in 0..self.mirrors.len() {
+            if self.mirrors[m].incoming > 0 {
+                self.mirrors[m].incoming -= 1;
+                if self.usable(m)
+                    && let Some(job) = self.take(m)
+                {
+                    return Some((m, job));
+                }
+                // Gone, or nothing is left for it.
+                self.mirrors[m].incoming = 0;
+            }
+        }
         let mut best: Option<usize> = None;
         for job in &self.pool {
             for at in job.eligible(&self.mirrors, self.parallel.mirrors) {
                 let m = job.urls[at].0;
                 let threads = self.mirrors[m].threads;
-                // One at its strikes is about to be given up.
-                if threads < self.parallel.per_origin.get()
-                    && self.mirrors[m].strikes < MAX_STRIKES
-                    && best.is_none_or(|b| threads < self.mirrors[b].threads)
-                {
+                if self.has_room(m) && best.is_none_or(|b| threads < self.mirrors[b].threads) {
                     best = Some(m);
                 }
             }
         }
         let m = best?;
         Some((m, self.take(m)?))
+    }
+
+    /// Whether `mirror` may get more connections: not given up, nor about
+    /// to be (at its strikes).
+    fn usable(&self, mirror: usize) -> bool {
+        let m = &self.mirrors[mirror];
+        !m.given_up && m.strikes < MAX_STRIKES
+    }
+
+    /// Whether `mirror` may get another thread, counting those reserved.
+    fn has_room(&self, mirror: usize) -> bool {
+        let m = &self.mirrors[mirror];
+        self.usable(mirror) && m.threads + m.incoming < self.parallel.per_origin.get()
+    }
+
+    /// How many connections moves may bring a mirror to: half of the
+    /// downloads at once and one more, but not all of them, so that
+    /// moving doesn't put every download on one mirror.
+    fn move_cap(&self) -> usize {
+        let n = self.parallel.downloads.get();
+        if n == 1 { 1 } else { (n / 2 + 1).min(n - 1) }
+    }
+
+    /// Whether a thread of `mirror` that is about to take a file from the
+    /// pool should end instead, so that a connection to a mirror that
+    /// answers sooner takes its place; if so, the place is reserved there.
+    /// See [`worth_moving`]. Only mirrors whose speed is known are
+    /// compared, only those whose files also end sooner as this process
+    /// sees them ([`Speed::seen`]), that a file in the pool may go to,
+    /// that have fewer connections than [`Stage::move_cap`], and not those
+    /// that connections moved from to this one.
+    fn move_from(&mut self, mirror: usize) -> bool {
+        let here = &self.mirrors[mirror].speed;
+        if !here.known() || self.pool.is_empty() {
+            return false;
+        }
+        let left = self.pool.len() as f64 / self.running.max(1) as f64;
+        let cap = self.move_cap();
+        // The one that waits least, of those whose files also end sooner
+        // as the supervisor sees them.
+        let mut best: Option<usize> = None;
+        for job in &self.pool {
+            for at in job.eligible(&self.mirrors, self.parallel.mirrors) {
+                let m = job.urls[at].0;
+                let to = &self.mirrors[m];
+                if m == mirror
+                    || !to.speed.known()
+                    || to.speed.seen.value >= here.seen.value
+                    || !self.has_room(m)
+                    || to.threads + to.incoming >= cap
+                    || to.moved_to.contains(&mirror)
+                {
+                    continue;
+                }
+                if best.is_none_or(|b| to.speed.wait.value() < self.mirrors[b].speed.wait.value()) {
+                    best = Some(m);
+                }
+            }
+        }
+        let Some(to) = best else {
+            return false;
+        };
+        let there = &self.mirrors[to].speed;
+        if !worth_moving(
+            here.wait.value(),
+            there.wait.value(),
+            here.seen.value,
+            there.setup.value,
+            left,
+        ) {
+            return false;
+        }
+        self.mirrors[to].incoming += 1;
+        if !self.mirrors[mirror].moved_to.contains(&to) {
+            self.mirrors[mirror].moved_to.push(to);
+        }
+        true
     }
 }
 
@@ -600,6 +814,9 @@ fn warn(message: &str) {
 enum Ended {
     /// Every file is done.
     Finished,
+    /// The thread ends so that a connection to a faster mirror takes its
+    /// place ([`Stage::move_from`]); the files it had are done.
+    Moved,
     /// Something failed elsewhere, so nothing more is downloaded.
     Stopped,
     /// The connection is over and files are left: whether it got
@@ -680,6 +897,9 @@ pub fn download_all<S: Sink>(
                     mirrors.push(Mirror {
                         origin: url.origin.clone(),
                         threads: 0,
+                        incoming: 0,
+                        speed: Speed::default(),
+                        moved_to: Vec::new(),
                         strikes: 0,
                         given_up: false,
                         why: None,
@@ -834,7 +1054,7 @@ fn serve_mirror<S: Sink>(
             }
         }
         match connection(workers, &origin, shared, mirror, mine, failed, done)? {
-            Ended::Finished | Ended::Stopped => break,
+            Ended::Finished | Ended::Stopped | Ended::Moved => break,
             Ended::Closed { progress: true, .. } => {}
             Ended::Closed {
                 progress: false,
@@ -873,6 +1093,7 @@ fn connection<S: Sink>(
     done: &impl Fn(usize, S, Downloaded) -> Result<()>,
 ) -> Result<Ended> {
     let first = mine.front().context("no file to download")?;
+    let opened = Instant::now();
     let conn = match http::connect(origin, TIMEOUT) {
         Ok(conn) => conn,
         Err(e) => {
@@ -893,7 +1114,17 @@ fn connection<S: Sink>(
     // an error, which then explains a failure to send them.
     let sent = custom.map_or(Ok(()), |certs| send_certs(&sock, certs));
     let mut window = VecDeque::new();
-    let result = serve(&sock, shared, mirror, mine, &mut window, failed, done).and_then(|ended| {
+    let result = serve(
+        &sock,
+        opened,
+        shared,
+        mirror,
+        mine,
+        &mut window,
+        failed,
+        done,
+    )
+    .and_then(|ended| {
         sent?;
         Ok(ended)
     });
@@ -927,8 +1158,18 @@ fn connection<S: Sink>(
 /// This thread is the only one that deals with the worker: it blocks
 /// reading the worker's output, and may block in `done`, which stalls the
 /// worker in turn. Sending never blocks.
+///
+/// It measures the mirror's [`Speed`] (`opened` is when the connection
+/// was opened), and before it takes a file from the pool, it asks whether
+/// the connection should move to a faster mirror instead: then it
+/// finishes the files it has and returns [`Ended::Moved`]. The worker
+/// times each response ([`Timing`]); the times this thread takes itself
+/// are those at which it reads the worker's messages, so a `done` that
+/// takes long makes them longer.
+#[allow(clippy::too_many_arguments)]
 fn serve<S: Sink>(
     sock: &File,
+    opened: Instant,
     shared: &Shared<S>,
     mirror: usize,
     mine: &mut VecDeque<Job<S>>,
@@ -945,6 +1186,10 @@ fn serve<S: Sink>(
     let mut reason = None;
     // Whether the worker takes more files.
     let mut open = true;
+    // Whether this connection is to make way for a faster one.
+    let mut moving = false;
+    // When the last file over this connection ended.
+    let mut last_end: Option<Instant> = None;
     // Results beyond the files sent are a reason to kill the worker.
     let unasked = "worker sent a result for a file that it wasn't sent";
     loop {
@@ -953,8 +1198,13 @@ fn serve<S: Sink>(
         if stopping && !window.front().is_some_and(|job| job.started) {
             return Ok(Ended::Stopped);
         }
-        while open && !stopping && window.len() < WINDOW {
-            let Some(mut job) = mine.pop_front().or_else(|| shared.lock().take(mirror)) else {
+        while open && !stopping && !moving && window.len() < WINDOW {
+            let next = mine.pop_front().or_else(|| {
+                let mut stage = shared.lock();
+                moving = stage.move_from(mirror);
+                if moving { None } else { stage.take(mirror) }
+            });
+            let Some(mut job) = next else {
                 break;
             };
             let item = serde_json::to_vec(&job.item())?;
@@ -972,6 +1222,10 @@ fn serve<S: Sink>(
                 let start: Start = message(&mut output, len)?;
                 let job = window.front_mut().context(unasked)?;
                 job.start(start).with_context(|| downloading(job))?;
+                if last_end.is_none() {
+                    let speed = &mut shared.lock().mirrors[mirror].speed;
+                    speed.setup.add(opened.elapsed().as_secs_f64());
+                }
             }
             CHUNK if len <= MAX_CHUNK => {
                 buf.resize(len, 0);
@@ -980,18 +1234,26 @@ fn serve<S: Sink>(
                 progress |= job.data(&buf).with_context(|| downloading(job))?;
             }
             END => {
-                let end: End = message(&mut output, len)?;
+                let (end, timing): (End, Option<Timing>) = message(&mut output, len)?;
                 let mut job = window.pop_front().context(unasked)?;
+                let now = Instant::now();
+                let previous = last_end.replace(now);
+                if matches!(end, End::Done | End::NotModified) {
+                    let speed = &mut shared.lock().mirrors[mirror].speed;
+                    speed.add(timing, previous.map(|p| now - p));
+                }
                 // Reasons can contain text from the server.
                 let context = downloading(&job);
                 match end {
                     End::Done => {
-                        let (index, sink, downloaded) = job.finish().context(context)?;
+                        let (index, sink, mut downloaded) = job.finish().context(context)?;
+                        downloaded.wait = timing.map(|t| t.wait);
                         done(index, sink, downloaded)?;
                         progress = true;
                     }
                     End::NotModified => {
-                        let (index, sink, downloaded) = job.not_modified().context(context)?;
+                        let (index, sink, mut downloaded) = job.not_modified().context(context)?;
+                        downloaded.wait = timing.map(|t| t.wait);
                         done(index, sink, downloaded)?;
                         progress = true;
                     }
@@ -1042,7 +1304,11 @@ fn serve<S: Sink>(
     // Nothing is left: the worker exits when its input ends.
     rustix::net::shutdown(sock, rustix::net::Shutdown::Write).context("shutting down socket")?;
     match read_header(&mut output).map_err(gone)? {
-        (DONE, 0) => Ok(Ended::Finished),
+        (DONE, 0) => Ok(if moving {
+            Ended::Moved
+        } else {
+            Ended::Finished
+        }),
         (ERROR, len) => Err(read_error(&mut output, len)),
         (tag, len) => bail!("unexpected message {tag} ({len} bytes) from worker"),
     }
@@ -1227,12 +1493,18 @@ pub(crate) mod download_worker {
                     item.restart,
                     item.unless.as_deref(),
                     &mut |event| match event {
-                        Event::Start(start) => write_frame(out, START, &serde_json::to_vec(start)?),
+                        // At once, so that the supervisor sees when the
+                        // body starts (for its measurements of the
+                        // mirror), not only once a buffer of it is full.
+                        Event::Start(start) => {
+                            write_frame(out, START, &serde_json::to_vec(start)?)?;
+                            out.flush()
+                        }
                         Event::Data(data) => write_frame(out, CHUNK, data),
                     },
                 )
                 .context("sending to supervisor")?;
-            write_frame(out, END, &serde_json::to_vec(&end)?)?;
+            write_frame(out, END, &serde_json::to_vec(&(end, conn.timing()))?)?;
             // The supervisor acts on the end of a file (and reads the head of
             // a short one) while the next request is under way.
             out.flush().context("sending to supervisor")?;
@@ -1265,6 +1537,135 @@ mod tests {
         drop(tx);
         assert_eq!(feed.next(), Some(12));
         assert_eq!(feed.next(), None);
+    }
+
+    #[test]
+    fn when_connections_move() {
+        // 20 ms against 8 ms of waiting for a file that takes 22 ms, 50
+        // ms to open a connection there: worth it for 10 files left, not
+        // for 5.
+        assert!(worth_moving(0.020, 0.008, 0.022, 0.050, 10.0));
+        assert!(!worth_moving(0.020, 0.008, 0.022, 0.050, 5.0));
+        // Files of 10 s: 15 ms less waiting isn't worth it, however many
+        // are left; nor for files of 120 ms (12.5 %), but for 70 ms.
+        assert!(!worth_moving(0.115, 0.100, 10.1, 0.050, 1000.0));
+        assert!(!worth_moving(0.115, 0.100, 0.120, 0.050, 1000.0));
+        assert!(worth_moving(0.115, 0.100, 0.070, 0.050, 1000.0));
+        // Mirrors measured over fiber: 23m to n-ix, not purring.
+        assert!(worth_moving(0.0129, 0.0085, 0.014, 0.1, 100.0));
+        assert!(!worth_moving(0.0100, 0.0085, 0.0105, 0.1, 100.0));
+        // Sooner, but by less than noise.
+        assert!(!worth_moving(0.0009, 0.0001, 0.001, 0.0, 1000.0));
+    }
+
+    #[test]
+    fn moves_spare_other_mirrors() {
+        let stage = |downloads| Stage::<Vec<u8>> {
+            pool: Vec::new(),
+            mirrors: Vec::new(),
+            parallel: Parallel::new(NonZeroUsize::new(downloads).unwrap()),
+            running: 0,
+            error: None,
+        };
+        // Moves bring a mirror to at most half the connections and one
+        // more, but not to all.
+        let caps: Vec<_> = [1, 2, 3, 4, 5, 8].map(|n| stage(n).move_cap()).into();
+        assert_eq!(caps, [1, 1, 2, 3, 3, 5]);
+    }
+
+    #[test]
+    fn moves_need_what_the_supervisor_sees() {
+        let ms = Duration::from_millis;
+        // A mirror known from 5 files that waited `wait` each, and ended
+        // `seen` apart.
+        let mirror = |name: &str, (wait, seen)| {
+            let mut speed = Speed::default();
+            for _ in 0..MIN_SAMPLES {
+                speed.add(Some(Timing { wait }), Some(seen));
+            }
+            speed.setup.add(0.05);
+            Mirror {
+                origin: Origin::parse(name).unwrap(),
+                threads: 1,
+                incoming: 0,
+                speed,
+                moved_to: Vec::new(),
+                strikes: 0,
+                given_up: false,
+                why: None,
+            }
+        };
+        let stage = |a, b| {
+            let pool = (0..100)
+                .map(|i| {
+                    let urls = ["http://a/f", "http://b/f"].map(|u| Url::parse(u).unwrap());
+                    let request = Request {
+                        urls: urls.to_vec(),
+                        max_size: 1000,
+                        restart_if_changed: false,
+                        unless: None,
+                        sink: Vec::new(),
+                    };
+                    Job::new(i, request, urls.into_iter().enumerate().collect())
+                })
+                .collect();
+            Stage::<Vec<u8>> {
+                pool,
+                mirrors: vec![mirror("http://a", a), mirror("http://b", b)],
+                parallel: Parallel::new(NonZeroUsize::new(4).unwrap()),
+                running: 2,
+                error: None,
+            }
+        };
+        // b's worker says it waits 2 ms against 20: the connection to a
+        // moves if b's files also end sooner, not if they end later.
+        let mut s = stage((ms(20), ms(22)), (ms(2), ms(4)));
+        assert!(s.move_from(0));
+        assert_eq!(s.mirrors[1].incoming, 1);
+        assert!(!stage((ms(20), ms(22)), (ms(2), ms(30))).move_from(0));
+        // Files that take 10 s don't move for 15 ms less waiting.
+        assert!(!stage((ms(115), ms(10_100)), (ms(100), ms(10_000))).move_from(0));
+    }
+
+    #[test]
+    fn speed_measurements() {
+        let ms = Duration::from_millis;
+        let mut speed = Speed::default();
+        for _ in 0..MIN_SAMPLES {
+            assert!(!speed.known());
+            speed.add(Some(Timing { wait: ms(10) }), Some(ms(13)));
+        }
+        assert!(!speed.known(), "no connection was opened");
+        speed.setup.add(0.05);
+        assert!(speed.known());
+        // A worker that says nothing adds only what the supervisor saw.
+        speed.add(None, Some(ms(13)));
+        assert_eq!((speed.wait.samples, speed.seen.samples), (5, 6));
+        assert!((speed.wait.value() - 0.010).abs() < 1e-9);
+        // The least of the last ones.
+        for wait in [30, 8, 40, 20] {
+            speed.add(Some(Timing { wait: ms(wait) }), None);
+        }
+        assert!((speed.wait.value() - 0.008).abs() < 1e-9);
+        for _ in 0..Least::LEN {
+            speed.add(Some(Timing { wait: ms(25) }), None);
+        }
+        assert!((speed.wait.value() - 0.025).abs() < 1e-9);
+        assert!((speed.seen.value - 0.013).abs() < 1e-9);
+    }
+
+    #[test]
+    fn averages_follow_changes() {
+        let mut a = Average::default();
+        a.add(1.0);
+        assert_eq!(a.value, 1.0);
+        a.add(2.0);
+        assert_eq!(a.value, 1.25);
+        for _ in 0..50 {
+            a.add(2.0);
+        }
+        assert!((a.value - 2.0).abs() < 1e-3);
+        assert_eq!(a.samples, 52);
     }
 
     #[test]

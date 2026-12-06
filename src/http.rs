@@ -9,11 +9,13 @@
 //! a version the client has. Redirects are not followed. Server
 //! certificates are checked against [`RootCerts`].
 
+use std::cell::Cell;
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv6Addr, TcpStream, ToSocketAddrs};
+use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use rustls::pki_types::CertificateDer;
@@ -319,6 +321,50 @@ pub enum End {
     NotModified,
 }
 
+/// How long a response took to start, as the connection read it from
+/// the network (below TLS). Requests aren't pipelined, so all that
+/// arrives after one was sent is its response.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Timing {
+    /// From sending the request to the first bytes of the response: a
+    /// round trip, and the server's time to answer.
+    pub wait: Duration,
+}
+
+/// When the current request was sent, and when bytes first arrived
+/// since.
+#[derive(Default)]
+struct Clock {
+    sent: Cell<Option<Instant>>,
+    first: Cell<Option<Instant>>,
+}
+
+/// A stream that notes on a [`Clock`] when a read first returns bytes.
+struct Timed<S> {
+    inner: S,
+    clock: Rc<Clock>,
+}
+
+impl<S: Read> Read for Timed<S> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 && self.clock.first.get().is_none() {
+            self.clock.first.set(Some(Instant::now()));
+        }
+        Ok(n)
+    }
+}
+
+impl<S: Write> Write for Timed<S> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 /// A piece of a response, as it arrives.
 pub(crate) enum Event<'a> {
     /// The head, before any of the body.
@@ -346,6 +392,9 @@ impl<T: Read + Write> Stream for T {}
 /// A connection to an origin, for one request after another.
 pub(crate) struct Connection<'a> {
     stream: BufReader<Box<dyn Stream + 'a>>,
+    clock: Rc<Clock>,
+    /// Of the last response, if bytes of it arrived.
+    timing: Option<Timing>,
     /// The `Host` header.
     host: String,
     /// Whether another request can be made.
@@ -361,6 +410,11 @@ impl<'a> Connection<'a> {
         origin: &Origin,
         roots: &RootCerts,
     ) -> Result<Connection<'a>> {
+        let clock = Rc::new(Clock::default());
+        let stream = Timed {
+            inner: stream,
+            clock: clock.clone(),
+        };
         let stream: Box<dyn Stream + 'a> = if origin.tls {
             let provider = Arc::new(rustls::crypto::ring::default_provider());
             let mut config = rustls::ClientConfig::builder_with_provider(provider)
@@ -376,6 +430,8 @@ impl<'a> Connection<'a> {
         };
         Ok(Connection {
             stream: BufReader::with_capacity(BUF_SIZE, stream),
+            clock,
+            timing: None,
             host: origin.authority(),
             open: true,
         })
@@ -386,6 +442,11 @@ impl<'a> Connection<'a> {
     /// said. It can still have closed it since.
     pub(crate) fn is_open(&self) -> bool {
         self.open
+    }
+
+    /// How long the last response took, if bytes of it arrived.
+    pub(crate) fn timing(&self) -> Option<Timing> {
+        self.timing
     }
 
     /// Request `path` and pass the head and the body of a `200 OK`
@@ -411,7 +472,13 @@ impl<'a> Connection<'a> {
     ) -> io::Result<End> {
         // Until the response turns out complete.
         self.open = false;
-        match self.exchange(path, resume, restart, unless, out) {
+        let result = self.exchange(path, resume, restart, unless, out);
+        let clock = &self.clock;
+        self.timing = match (clock.sent.take(), clock.first.get()) {
+            (Some(sent), Some(first)) if first >= sent => Some(Timing { wait: first - sent }),
+            _ => None,
+        };
+        match result {
             Ok(end) => Ok(end),
             Err(Broken::Closed(reason)) => Ok(End::Closed(reason)),
             Err(Broken::Failed(reason)) => Ok(End::Failed(reason)),
@@ -453,6 +520,9 @@ impl<'a> Connection<'a> {
             .write_all(request.as_bytes())
             .and_then(|()| stream.flush())
             .map_err(|e| net_error("sending request", e))?;
+        // What arrived before (a TLS handshake) isn't the response.
+        self.clock.sent.set(Some(Instant::now()));
+        self.clock.first.set(None);
 
         let head = read_head(&mut self.stream)?;
         let mut persistent = head.persistent;
@@ -1014,6 +1084,28 @@ mod tests {
         }
         drop(conn);
         (got, String::from_utf8(fake.sent).unwrap())
+    }
+
+    #[test]
+    fn times_responses() {
+        let ok = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi";
+        let mut fake = Fake {
+            responses: [ok.to_vec(), ok.to_vec()].into(),
+            response: VecDeque::new(),
+            sent: Vec::new(),
+        };
+        let origin = Origin::parse("http://example.org").unwrap();
+        let mut conn = Connection::new(&mut fake, &origin, &RootCerts::default()).unwrap();
+        let get = |conn: &mut Connection| {
+            let end = conn.get("/x", None, false, None, &mut |_| Ok(())).unwrap();
+            assert_eq!(end, End::Done);
+            conn.timing().unwrap()
+        };
+        get(&mut conn);
+        get(&mut conn);
+        // Nothing arrives for the third: no timing.
+        conn.get("/x", None, false, None, &mut |_| Ok(())).unwrap();
+        assert_eq!(conn.timing(), None);
     }
 
     /// Request a file from a server with `response`.
