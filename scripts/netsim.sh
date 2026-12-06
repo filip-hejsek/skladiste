@@ -28,6 +28,12 @@
 #                   reorders packets with jitter)
 #   --loss PCT      packet loss on the downlink (default 0)
 #   --queue N       queue of the downlink in packets (default 1000)
+#   --qdisc NAME    queue of the downlink, under HTB for its rate: fifo
+#                   (default; --queue packets of 1514 bytes, counted in
+#                   bytes) or fq_codel (as Linux and many routers use, at
+#                   its default limit). The downlink's delay, jitter and
+#                   loss are applied on each mirror's side of the router,
+#                   before the queue.
 #   --root DIR      directory every mirror serves (default
 #                   tmp/netsim/files)
 #   --http          plain HTTP instead of HTTPS
@@ -257,14 +263,14 @@ EOF
 }
 
 simulate() {
-	local down=500mbit up=50mbit rtt=10 jitter=0 loss=0 queue=1000
+	local down=500mbit up=50mbit rtt=10 jitter=0 loss=0 queue=1000 qdisc=fifo
 	root=$state/files
 	http=0
 	logs=
 	local mirrors=()
 	while (($#)); do
 		case $1 in
-		--profile | --down | --up | --rtt | --jitter | --loss | --queue | --root | --mirror | --logs)
+		--profile | --down | --up | --rtt | --jitter | --loss | --queue | --qdisc | --root | --mirror | --logs)
 			(($# >= 2)) || usage
 			case $1 in
 			--profile)
@@ -286,6 +292,15 @@ simulate() {
 			--jitter) jitter=$2 ;;
 			--loss) loss=$2 ;;
 			--queue) queue=$2 ;;
+			--qdisc)
+				case $2 in
+				fifo | fq_codel) qdisc=$2 ;;
+				*)
+					echo "unknown qdisc: $2" >&2
+					exit 1
+					;;
+				esac
+				;;
 			--root) root=$(realpath "$2") ;;
 			--mirror) mirrors+=("$2") ;;
 			--logs) logs=$(realpath -m "$2") ;;
@@ -336,7 +351,19 @@ simulate() {
 	local half_rtt
 	half_rtt=$(half "$rtt")
 	in_ns "$client" bash -c "$(declare -f netem); netem cl1 $half_rtt $jitter rate $up limit $queue"
-	netem cl0 "$half_rtt" "$jitter" rate "$down" limit "$queue" loss "$loss%"
+	# With fq_codel, what netem does on the downlink is done on the
+	# mirrors' side, so that the queue is fq_codel's.
+	# netem's own limit would count GSO buffers of up to 64 KB, so the
+	# FIFO is a bfifo of --queue full-sized packets in bytes.
+	local down_delay=$half_rtt down_jitter=$jitter down_loss=(loss "$loss%") leaf
+	if [[ $qdisc == fifo ]]; then
+		leaf=(bfifo limit $((queue * 1514)))
+	else
+		leaf=(fq_codel)
+	fi
+	tc qdisc add dev cl0 root handle 1: htb default 1
+	tc class add dev cl0 parent 1: classid 1:1 htb rate "$down" ceil "$down" quantum 60000
+	tc qdisc add dev cl0 parent 1:1 "${leaf[@]}"
 	local client_mac
 	client_mac=$(mac "$client" cl1)
 
@@ -370,9 +397,10 @@ simulate() {
 		in_ns "$mirror" ip addr add "$addr/24" dev "m${i}b"
 		in_ns "$mirror" ip link set "m${i}b" up
 		half_rtt=$(half "$m_rtt")
-		local rate=()
+		local rate=() to_router
 		[[ -z $m_rate ]] || rate=(rate "$m_rate")
-		in_ns "$mirror" bash -c "$(declare -f netem); netem m${i}b $half_rtt 0 ${rate[*]} limit $queue"
+		to_router=$(awk -v a="$half_rtt" -v b="$down_delay" 'BEGIN { printf "%g", a + b }')
+		in_ns "$mirror" bash -c "$(declare -f netem); netem m${i}b $to_router $down_jitter ${rate[*]} limit $queue ${down_loss[*]}"
 		netem "m${i}a" "$half_rtt" 0 limit "$queue"
 		# Static neighbours: no ARP round trip on the first connection.
 		in_ns "$mirror" ip neigh replace 10.77.0.2 lladdr "$client_mac" dev "m${i}b" nud permanent

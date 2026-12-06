@@ -41,6 +41,16 @@ network namespace behind simulated mirrors, all under `unshare -rn`
 number and the request's number on it, to see how a client uses its
 connections.
 
+HTB does the downlink's rate, and its queue (`--qdisc`) is a FIFO
+(`--queue` packets of 1514 bytes, counted in bytes: 1000 by default,
+16 ms at 730 Mbit/s, 200 ms at 60) or fq_codel, as Linux and many
+routers use (default limits); the downlink's delay, jitter and loss are
+applied on the mirrors' side, before it. Not netem's own limit: it
+counts buffers, which GSO makes up to 64 KB, so 1000 of them held up
+to 11.6 MB. Nor capping GSO at a packet (`gso_max_size 1500`), which
+makes the mirror's stack pay for each packet: one connection was then
+app-limited at about 590 Mbit/s.
+
 Static neighbour entries, so the first connection pays no ARP round
 trip. HTTPS by default, as the handshake is part of what a new
 connection costs; the script's own CA (in `tmp/netsim/tls`) has the
@@ -52,9 +62,9 @@ Network profiles (`--profile`), from the calibration below: `fiber`
 (730/720 Mbit/s, 19 ms), `router` (90 Mbit/s, 19 ms), `wifi-5ghz`
 (60 Mbit/s, 20 ms), `wifi-24ghz` (45 Mbit/s, 20 ms), `wifi-weak`
 (12 Mbit/s, 20 ms); the RTT is the whole round trip to geo, and
-uplinks other than fiber's are guesses. One connection gets 638 Mbit/s
-of `fiber` over HTTPS for a 200 MB file (653 over HTTP; netem's rate
-includes headers), 528 for 50 MB (slow start). Still to add: a server,
+uplinks other than fiber's are guesses. One connection gets 624 Mbit/s
+of `fiber` over HTTPS for a 200 MB file (643 over HTTP; the rate
+includes headers), 473-475 for 50 MB (slow start). Still to add: a server,
 and the jitter and retransmissions of weak WiFi.
 
 Mirror sets: one origin; 2-5 equal mirrors; one near mirror and farther
