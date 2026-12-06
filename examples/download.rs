@@ -39,6 +39,11 @@ struct Args {
     /// --parallel-downloads].
     #[arg(long, value_name = "N")]
     connections_per_server: Option<NonZeroUsize>,
+    /// Of the downloads at once, how many take the smallest files first
+    /// (the others the largest) [default: skl's, one less than
+    /// --parallel-downloads].
+    #[arg(long, value_name = "N")]
+    small: Option<usize>,
     /// Root certificates, as skl's `--ca-certs`.
     #[arg(long, env = "SKL_CA_CERTS", value_name = "FILE")]
     ca_certs: Option<PathBuf>,
@@ -124,6 +129,9 @@ fn run(args: Args) -> Result<()> {
     if let Some(n) = args.connections_per_server {
         parallel.per_origin = n;
     }
+    if let Some(n) = args.small {
+        parallel.small = n;
+    }
     workers.set_downloads(parallel);
     let done = Mutex::new(Vec::new());
     let start = Instant::now();
@@ -157,12 +165,13 @@ fn run(args: Args) -> Result<()> {
 
     let total: u64 = files.iter().map(|f| f.0).sum();
     println!(
-        "{} files, {:.1} MiB in {:.2} s ({:.1} Mbit/s), {} at once, {} mirrors, {} per server",
+        "{} files, {:.1} MiB in {:.2} s ({:.1} Mbit/s), {} at once ({} small first), {} mirrors, {} per server",
         files.len(),
         total as f64 / (1 << 20) as f64,
         elapsed.as_secs_f64(),
         total as f64 * 8.0 / 1e6 / elapsed.as_secs_f64(),
         parallel.downloads,
+        parallel.small,
         parallel.mirrors,
         parallel.per_origin
     );

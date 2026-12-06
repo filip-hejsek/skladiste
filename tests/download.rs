@@ -28,6 +28,7 @@ fn workers_with(downloads: usize, mirrors: usize, per_origin: usize) -> Workers 
         downloads: n(downloads),
         mirrors: n(mirrors),
         per_origin: n(per_origin),
+        small: 0,
     });
     workers
 }

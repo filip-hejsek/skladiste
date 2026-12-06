@@ -306,9 +306,10 @@ are in BUGS.md.
   archive for its id. `.PKGINFO`'s name and version must match the
   entry's, also for packages imported before. The architecture must be
   `x86_64` or `any`.
-- Downloads go largest first by `%CSIZE%`. The import jobs take
-  finished downloads first, then the archives already there (largest
-  first).
+- Downloads are requested largest first by `%CSIZE%` (but most
+  connections take the smallest first while files are small; see Mirrors
+  under Downloads). The import jobs take finished downloads first, then
+  the archives already there (largest first).
 
 ## Dependency resolution
 
@@ -446,10 +447,26 @@ are in BUGS.md.
     under 1, since a body's time misses its first packet, most of a
     small file. What holds moves back on a full link is that a shared
     queue adds the same to every mirror's wait.
+- All connections but one take the smallest files first
+  (`Parallel::small`), as long as the smallest file left is small: its
+  wait for a response takes at least a fifth of its time, at the wait
+  and body rate that connection measured. Then every connection takes
+  the largest first, so that the files left for the end are small and
+  connections end together. With largest first alone, the small files
+  are left for the end, where each waits a round trip with the link
+  mostly idle; taken alongside the large ones, their waits overlap the
+  large bodies. The large-first connection gets the link to itself
+  between other connections' requests, so one is enough (one alone gets
+  555 of 624 Mbit/s of `large60` on `fiber`, losing only its round trip
+  between files, which the others fill). Without switching, the two
+  kinds met at files whose size grew with the number of small-first
+  connections, and those ended alone (BUGS.md, Downloads): a sweep of N=8
+  on one mirror was best with 3-4 small-first and lost 1.2 s with 8;
+  switching made 3 to 7 the same within 0.1 s.
 - Mirrors: a request has a list of URLs, the same file on each mirror,
   in order of preference. The files wait in one pool, in request order
   (largest first), and each connection's thread takes the first file it
-  may serve: one whose first `--mirrors-at-once` usable mirrors include
+  may serve (the last, if it takes the smallest first): one whose first `--mirrors-at-once` usable mirrors include
   its origin (usable: not given up, and not failed that file). A
   coordinator in `download_all` starts the threads, each with its first
   file, so none starts without one: while fewer than N run, it picks of

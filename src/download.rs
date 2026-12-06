@@ -89,16 +89,26 @@ pub struct Parallel {
     pub mirrors: NonZeroUsize,
     /// Connections to one origin at once, at most.
     pub per_origin: NonZeroUsize,
+    /// Of the connections at once, how many take the smallest files first
+    /// (the others the largest), while the smallest file left is one whose
+    /// wait for a response takes a good share of its time: its waits then
+    /// overlap the large files' bodies: at least a fifth, at the wait and
+    /// rate the connection measured. Once one of them finds it isn't,
+    /// every connection takes the largest first, so that the files left
+    /// for the end are small ones.
+    pub small: usize,
 }
 
 impl Parallel {
     /// `downloads` at once, spread over that many mirrors where there are
-    /// as many, else with more connections to each.
+    /// as many, else with more connections to each; all but one take the
+    /// smallest files first.
     pub fn new(downloads: NonZeroUsize) -> Self {
         Parallel {
             downloads,
             mirrors: downloads,
             per_origin: downloads,
+            small: downloads.get() - 1,
         }
     }
 }
@@ -164,7 +174,9 @@ pub struct Request<S> {
     /// Where the file is, in order of preference: mirrors that have the
     /// same file. At least one.
     pub urls: Vec<Url>,
-    /// The download fails if the file is larger.
+    /// The download fails if the file is larger. Also taken as its size
+    /// where downloads are scheduled by size ([`Parallel::small`]), so it
+    /// should be the size where that is known.
     pub max_size: u64,
     /// What to do when the file is to be continued after its connection
     /// broke, and the server has another version of it by then: download
@@ -608,6 +620,42 @@ fn worth_moving(here: f64, there: f64, per_file: f64, setup: f64, left: f64) -> 
     saved > MOVE_MIN_GAIN && saved >= MOVE_SHARE * per_file && left * saved > 2.0 * setup
 }
 
+/// Whether a file of `size` bytes is small, over a connection that waits
+/// `wait` seconds for a response and then gets `rate` bytes a second: if
+/// the wait is at least [`MOVE_SHARE`] of the file's time, as for
+/// moving connections. Such files are worth taking alongside large ones
+/// ([`Parallel::small`]).
+fn is_small(size: u64, wait: f64, rate: f64) -> bool {
+    wait >= MOVE_SHARE * (wait + size as f64 / rate)
+}
+
+/// What a thread that takes the smallest files first measures of them,
+/// to tell when they stop being small ([`is_small`]): over all its
+/// connections.
+#[derive(Clone, Copy, Debug, Default)]
+struct Pace {
+    /// Waits for a response, as in [`Speed::wait`].
+    wait: Least,
+    /// Bytes and seconds of bodies, from the first bytes to the end, as
+    /// the supervisor sees them. Their ratio is the rate, weighted by
+    /// bytes, so that bodies too short to time don't skew it.
+    bytes: Average,
+    body: Average,
+}
+
+impl Pace {
+    /// Whether a file of `size` bytes is small, or not known not to be.
+    fn small(&self, size: u64) -> bool {
+        if self.wait.samples < MIN_SAMPLES
+            || self.body.samples < MIN_SAMPLES
+            || self.body.value <= 0.0
+        {
+            return true;
+        }
+        is_small(size, self.wait.value(), self.bytes.value / self.body.value)
+    }
+}
+
 /// The download stage's state, shared by its threads.
 struct Stage<S> {
     /// Files that no thread has, by their position among the requests.
@@ -616,19 +664,42 @@ struct Stage<S> {
     parallel: Parallel,
     /// Threads serving a mirror, in all.
     running: usize,
+    /// Of those, the ones that take the smallest files first.
+    small_running: usize,
+    /// Whether no file left is small ([`Parallel::small`]): then every
+    /// thread takes the largest first.
+    small_done: bool,
     /// The first failure of the stage itself.
     error: Option<anyhow::Error>,
 }
 
 impl<S: Sink> Stage<S> {
-    /// The first file in the pool that `mirror` may take, moved to it.
-    fn take(&mut self, mirror: usize) -> Option<Job<S>> {
-        let (i, at) = self.pool.iter().enumerate().find_map(|(i, job)| {
+    /// The first file in the pool that `mirror` may take, moved to it;
+    /// for a thread that takes the smallest first (`pace`), the last one
+    /// while it is small by what the thread measured. If it isn't, no
+    /// thread takes the smallest first any more.
+    fn take(&mut self, mirror: usize, pace: Option<&Pace>) -> Option<Job<S>> {
+        let find = |(i, job): (usize, &Job<S>)| {
             let at = job
                 .eligible(&self.mirrors, self.parallel.mirrors)
                 .find(|&at| job.urls[at].0 == mirror)?;
             Some((i, at))
-        })?;
+        };
+        let mut found = None;
+        if let Some(pace) = pace
+            && !self.small_done
+        {
+            let (i, at) = self.pool.iter().enumerate().rev().find_map(find)?;
+            if pace.small(self.pool[i].max_size) {
+                found = Some((i, at));
+            } else {
+                self.small_done = true;
+            }
+        }
+        let (i, at) = match found {
+            Some(found) => found,
+            None => self.pool.iter().enumerate().find_map(find)?,
+        };
         let mut job = self.pool.remove(i);
         job.move_to(at);
         Some(job)
@@ -719,14 +790,24 @@ impl<S: Sink> Stage<S> {
     /// are spread over the mirrors before any gets a second one.
     ///
     /// Threads reserved by [`Stage::move_from`] come first.
-    fn next_start(&mut self) -> Option<(usize, Job<S>)> {
+    ///
+    /// Also says whether the thread is to take the smallest files first,
+    /// so that [`Parallel::small`] of them do.
+    fn next_start(&mut self) -> Option<(usize, Job<S>, bool)> {
+        let large = self.running - self.small_running;
+        let small = large
+            >= self
+                .parallel
+                .downloads
+                .get()
+                .saturating_sub(self.parallel.small);
         for m in 0..self.mirrors.len() {
             if self.mirrors[m].incoming > 0 {
                 self.mirrors[m].incoming -= 1;
                 if self.usable(m)
-                    && let Some(job) = self.take(m)
+                    && let Some(job) = self.take(m, small.then_some(&Pace::default()))
                 {
-                    return Some((m, job));
+                    return Some((m, job, small));
                 }
                 // Gone, or nothing is left for it.
                 self.mirrors[m].incoming = 0;
@@ -743,7 +824,7 @@ impl<S: Sink> Stage<S> {
             }
         }
         let m = best?;
-        Some((m, self.take(m)?))
+        Some((m, self.take(m, small.then_some(&Pace::default()))?, small))
     }
 
     /// Whether `mirror` may get more connections: not given up, nor about
@@ -951,6 +1032,8 @@ pub fn download_all<S: Sink>(
             mirrors,
             parallel: workers.downloads(),
             running: 0,
+            small_running: 0,
+            small_done: false,
             error: None,
         }),
         changed: Condvar::new(),
@@ -966,12 +1049,13 @@ pub fn download_all<S: Sink>(
                     continue;
                 }
                 while stage.running < stage.parallel.downloads.get() {
-                    let Some((m, job)) = stage.next_start() else {
+                    let Some((m, job, small)) = stage.next_start() else {
                         break;
                     };
                     stage.mirrors[m].threads += 1;
                     stage.running += 1;
-                    s.spawn(move || run_mirror(workers, shared, m, job, failed, done));
+                    stage.small_running += usize::from(small);
+                    s.spawn(move || run_mirror(workers, shared, m, job, small, failed, done));
                 }
             }
             if stage.running == 0 && (stopping || stage.pool.is_empty()) {
@@ -1020,12 +1104,13 @@ fn run_mirror<S: Sink>(
     shared: &Shared<S>,
     mirror: usize,
     first: Job<S>,
+    small: bool,
     failed: &AtomicBool,
     done: &impl Fn(usize, S, Downloaded) -> Result<()>,
 ) {
     let mut mine = VecDeque::from([first]);
     let exit = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        serve_mirror(workers, shared, mirror, &mut mine, failed, done)
+        serve_mirror(workers, shared, mirror, &mut mine, small, failed, done)
     }));
     let mut stage = shared.lock();
     for job in mine {
@@ -1033,6 +1118,7 @@ fn run_mirror<S: Sink>(
     }
     stage.mirrors[mirror].threads -= 1;
     stage.running -= 1;
+    stage.small_running -= usize::from(small);
     let panic = match exit {
         Ok(Ok(None)) => None,
         Ok(Ok(Some(why))) => {
@@ -1068,10 +1154,12 @@ fn serve_mirror<S: Sink>(
     shared: &Shared<S>,
     mirror: usize,
     mine: &mut VecDeque<Job<S>>,
+    small: bool,
     failed: &AtomicBool,
     done: &impl Fn(usize, S, Downloaded) -> Result<()>,
 ) -> Result<Option<anyhow::Error>> {
     let origin = shared.lock().mirrors[mirror].origin.clone();
+    let mut pace = Pace::default();
     while !failed.load(Ordering::Relaxed) {
         {
             let mut stage = shared.lock();
@@ -1081,13 +1169,14 @@ fn serve_mirror<S: Sink>(
             }
             // A connection is opened only for a file.
             if mine.is_empty() {
-                match stage.take(mirror) {
+                match stage.take(mirror, small.then_some(&pace)) {
                     Some(job) => mine.push_back(job),
                     None => break,
                 }
             }
         }
-        match connection(workers, &origin, shared, mirror, mine, failed, done)? {
+        let small = small.then_some(&mut pace);
+        match connection(workers, &origin, shared, mirror, mine, small, failed, done)? {
             Ended::Finished | Ended::Stopped | Ended::Moved => break,
             Ended::Closed { progress: true, .. } => {}
             Ended::Closed {
@@ -1117,12 +1206,14 @@ fn serve_mirror<S: Sink>(
 /// Open a connection to `origin` (`mirror`) and run a worker on it for
 /// the files in `mine`, and those it takes from the pool, until there
 /// are none or the connection ends. Files left are in `mine` then.
+#[allow(clippy::too_many_arguments)]
 fn connection<S: Sink>(
     workers: &Workers,
     origin: &Origin,
     shared: &Shared<S>,
     mirror: usize,
     mine: &mut VecDeque<Job<S>>,
+    small: Option<&mut Pace>,
     failed: &AtomicBool,
     done: &impl Fn(usize, S, Downloaded) -> Result<()>,
 ) -> Result<Ended> {
@@ -1155,6 +1246,7 @@ fn connection<S: Sink>(
         mirror,
         mine,
         &mut window,
+        small,
         failed,
         done,
     )
@@ -1208,6 +1300,7 @@ fn serve<S: Sink>(
     mirror: usize,
     mine: &mut VecDeque<Job<S>>,
     window: &mut VecDeque<Job<S>>,
+    mut small: Option<&mut Pace>,
     failed: &AtomicBool,
     done: &impl Fn(usize, S, Downloaded) -> Result<()>,
 ) -> Result<Ended> {
@@ -1241,7 +1334,11 @@ fn serve<S: Sink>(
             let next = mine.pop_front().or_else(|| {
                 let mut stage = shared.lock();
                 moving = stage.move_from(mirror);
-                if moving { None } else { stage.take(mirror) }
+                if moving {
+                    None
+                } else {
+                    stage.take(mirror, small.as_deref())
+                }
             });
             let Some(mut job) = next else {
                 break;
@@ -1280,6 +1377,17 @@ fn serve<S: Sink>(
                 if matches!(end, End::Done | End::NotModified) {
                     let speed = &mut shared.lock().mirrors[mirror].speed;
                     speed.add(timing, previous.map(|p| now - p));
+                }
+                if let Some(pace) = small.as_deref_mut()
+                    && matches!(end, End::Done)
+                {
+                    if let Some(timing) = timing {
+                        pace.wait.add(timing.wait.as_secs_f64());
+                    }
+                    if let Some((at, from)) = job.started_at {
+                        pace.bytes.add(job.received.saturating_sub(from) as f64);
+                        pace.body.add((now - at).as_secs_f64());
+                    }
                 }
                 // Reasons can contain text from the server.
                 let context = downloading(&job);
@@ -1598,12 +1706,77 @@ mod tests {
     }
 
     #[test]
+    fn small_files() {
+        // 20 ms of waiting at 11 MB/s: small up to 4 times the bytes
+        // that the wait could have brought (880 KB).
+        assert!(is_small(800_000, 0.020, 11e6));
+        assert!(!is_small(1_000_000, 0.020, 11e6));
+    }
+
+    #[test]
+    fn small_first_until_files_arent_small() {
+        // Files of 5000 down to 1000 bytes, largest first.
+        let pool = (0..5)
+            .map(|i| {
+                let url = Url::parse("http://a/f").unwrap();
+                let request = Request {
+                    urls: vec![url.clone()],
+                    max_size: 5000 - 1000 * i as u64,
+                    restart_if_changed: false,
+                    unless: None,
+                    sink: Vec::new(),
+                };
+                Job::new(i, request, vec![(0, url)])
+            })
+            .collect();
+        let mut stage = Stage::<Vec<u8>> {
+            pool,
+            mirrors: vec![Mirror {
+                origin: Origin::parse("http://a").unwrap(),
+                threads: 2,
+                incoming: 0,
+                speed: Speed::default(),
+                moved_to: Vec::new(),
+                strikes: 0,
+                given_up: false,
+                why: None,
+            }],
+            parallel: Parallel::new(NonZeroUsize::new(2).unwrap()),
+            running: 2,
+            small_running: 1,
+            small_done: false,
+            error: None,
+        };
+        // Waits of 20 ms, and bodies at `rate` bytes a second.
+        let pace = |rate: f64| {
+            let mut pace = Pace::default();
+            for _ in 0..MIN_SAMPLES {
+                pace.wait.add(0.020);
+                pace.bytes.add(rate);
+                pace.body.add(1.0);
+            }
+            pace
+        };
+        let mut take = |pace: Option<&Pace>| stage.take(0, pace).unwrap().max_size;
+        assert_eq!(take(None), 5000);
+        // Until it is measured, the smallest is taken.
+        assert_eq!(take(Some(&Pace::default())), 1000);
+        // Small up to 1600 bytes at 20 KB/s.
+        assert_eq!(take(Some(&pace(20e3))), 4000);
+        // Then no thread takes the smallest first, whatever it measured.
+        assert_eq!(take(Some(&pace(1e6))), 3000);
+        assert_eq!(take(Some(&Pace::default())), 2000);
+    }
+
+    #[test]
     fn moves_spare_other_mirrors() {
         let stage = |downloads| Stage::<Vec<u8>> {
             pool: Vec::new(),
             mirrors: Vec::new(),
             parallel: Parallel::new(NonZeroUsize::new(downloads).unwrap()),
             running: 0,
+            small_running: 0,
+            small_done: false,
             error: None,
         };
         // Moves bring a mirror to at most half the connections and one
@@ -1653,6 +1826,8 @@ mod tests {
                 mirrors: vec![mirror("http://a", a), mirror("http://b", b)],
                 parallel: Parallel::new(NonZeroUsize::new(4).unwrap()),
                 running: 2,
+                small_running: 0,
+                small_done: false,
                 error: None,
             }
         };

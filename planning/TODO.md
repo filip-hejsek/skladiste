@@ -27,11 +27,24 @@ left of that design: image records (see Images).
     is optimal for one downloader and one importer. Downloading is
     usually slower, which gives largest import first. Sizes are known
     beforehand from the repo database (`%CSIZE%`, `%ISIZE%`). Now the
-    order is largest `%CSIZE%` first, across all mirrors.
+    order is largest `%CSIZE%` first, across all mirrors, with most
+    connections taking the smallest first while files are small.
   - Fall back when a download is slow: sketched in WORKERS.md
     (Fallback). Now only failures move a file to another mirror.
   - Parallel downloads: validate the defaults and moving connections on
     real mirrors with skl itself (planning/BENCHMARKS.md, Real mirrors).
+  - Moves with small-first connections: a connection moves only to a
+    mirror whose files end sooner (`Speed::seen`), which mixes file
+    sizes when some mirrors serve the small files and others the large
+    ones. A large-first connection's mirror looks slow by it, so
+    small-first connections don't move there even when it waits less,
+    and the large-first one can stay on a mirror that waits long.
+    `seen` should compare like with like, e.g. per byte or per
+    connection kind.
+  - Redistribute connections when the small-first ones switch to
+    largest first. The small-first phase moves connections to mirrors
+    that wait least, and they stay there for the large files, where
+    bandwidth matters more than the wait.
   - A sync's database can go to another mirror than the one its latest
     record is from, which then sends all of it instead
     of a `304`. The record's mirror should get it first.
