@@ -216,8 +216,49 @@ already come within 20 % of the link, and 5 within 6 %.
   nothing except on the direct link, so the link is the limit, not a
   limit per connection; there 10 MB is too short for slow start
   (`--size 50` instead). WiFi at -58 dBm on 2.4 GHz had handshakes up to
-  240 ms (retransmissions, probably). Still to do: other mirrors than
-  geo, a server, and the container on the direct link (pasta).
+  240 ms (retransmissions, probably).
+- Mirrors (the direct link; the 5 fastest of a fresh `reflector
+  --country Czechia,Germany --fastest 10` list, in its order; 10 MB,
+  geo with 50 MB):
+
+  | mirror                 | request, kept | TCP, TLS, first byte new | alone, 4 at once |
+  |------------------------|---------|---------------------|------------------|
+  | mirrors.purring.online | 9.5 ms  | 9, 23, 9 ms         | 241, 526 Mbit/s  |
+  | mirrors.n-ix.net       | 7.9 ms  | 9, 79, 56 ms        | 692, 799 Mbit/s  |
+  | mirror.it4i.cz         | 64.8 ms | 10, 22, 64 ms       | 540, 597 Mbit/s  |
+  | mirrors.foxmire.space  | 16.0 ms | 15, 26, 16 ms       | 484, 398 Mbit/s  |
+  | mirror.23m.com         | 11.7 ms | 12, 34, 14 ms       | 556, 530 Mbit/s  |
+  | geo.mirror.pkgbuild.com | 18.7 ms | 15, 30, 17 ms      | 619, 510 Mbit/s  |
+
+  The cost per file differs 8-fold, and reflector's order (by
+  throughput) doesn't show it: it4i is 10 ms away but takes about
+  55 ms to answer each request. n-ix is slow to set up a connection and
+  the fastest over a kept one.
+- pasta: in the container on the same link, geo with 50 MB gave 604
+  and 496 Mbit/s (host 619 and 510), and the same handshake and request
+  times to the millisecond; so the container is fine for benchmarks.
+- Servers: an Oracle cloud VM is 1.2 ms from geo but gets 51 Mbit/s
+  alone and 49 with 4 at once (a cap of the VM, apparently), with
+  TLS handshakes of 100-200 ms. An Anthropic cloud environment reaches
+  mirrors through a local proxy (TCP connect 0.1 ms): 70 ms per request
+  on a kept connection, 106 Mbit/s over one connection and 308 with 4,
+  where parallel downloads matter most.
+
+Spreading over mirrors, simulated with these six (the fiber link at
+6 ms, each mirror adding the rest of its request time; it4i's server
+time as round trip; the small files; 2 rounds within 0.03 s):
+
+| mirrors at once | N=5, reflector's order | N=5, it4i first | N=8, reflector's order |
+|-----------------|------------------------|-----------------|------------------------|
+| N (default)     | 3.96 s                 | 3.97 s          | 3.05 s                 |
+| 2               | 3.12 s                 | 5.18 s          | 2.63 s                 |
+| 1               | 3.20 s                 | 14.25 s         | 2.68 s                 |
+
+With all five in use, it4i took 47 of the 997 files: the shared pool
+keeps a slow mirror from holding up the end, but connections on slower
+mirrors move fewer files. Concentrating gains about 25 % when the first
+mirrors are the fastest per file and loses up to 3.6-fold when they
+aren't; a list's order doesn't say which.
 - Validation: only a few configurations chosen from the sweeps (the
   current behaviour, the chosen default, its closest alternative), from
   WiFi (place in the room and band recorded), ethernet (fiber, about

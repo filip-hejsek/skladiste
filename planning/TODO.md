@@ -30,9 +30,11 @@ left of that design: image records (see Images).
     order is largest `%CSIZE%` first, across all mirrors.
   - Fall back when a download is slow: sketched in WORKERS.md
     (Fallback). Now only failures move a file to another mirror.
-  - Parallel downloads: the defaults (5 at once, over up to 5 mirrors,
-    up to 5 per server) follow pacman and are to be chosen from the
-    sweeps and real mirrors in planning/BENCHMARKS.md.
+  - Parallel downloads: move connections to the mirrors that answer
+    fastest per file (time per request on a kept connection), which
+    gains about 25 % in simulation over spreading evenly
+    (planning/BENCHMARKS.md, Spreading over mirrors). Validate the
+    defaults on real mirrors with skl itself.
   - A sync's database can go to another mirror than the one its latest
     record is from, which then sends all of it instead
     of a `304`. The record's mirror should get it first.

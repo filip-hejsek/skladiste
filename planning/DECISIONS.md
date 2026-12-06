@@ -386,8 +386,15 @@ are in BUGS.md.
   997 files under 1 MB, 185 MiB, 20 ms RTT, 500 Mbit/s): one connection
   24.0 s, 2 12.1 s, 5 5.6 s, 8 4.4 s; pacman 7.1 with the same
   `ParallelDownloads` 24.4, 21.9, 6.3-6.5 and 4.75 s. At 50 Mbit/s,
-  5 at once 33.0 s against 53.4 s over one connection. The defaults
-  are provisional until checked on real mirrors (TODO.md).
+  5 at once 33.0 s against 53.4 s over one connection. On the measured
+  fiber link more keeps paying off (8: 3.55 s, 16: 2.71 s, the transfer
+  alone 2.3 s), over WiFi 5 is within 6 % of the link; 5 stays the
+  default, as pacman's and gentler on mirrors. Mirrors at once default
+  to N: measured mirrors differ 8-fold in time per file, and the order
+  of a mirror list doesn't show it (reflector sorts by throughput), so
+  spreading is the robust choice: 3.96 s whichever mirror comes first,
+  against 3.12 s with the first two when they happen to be fastest and
+  5.18 s (2) or 14.25 s (1) when a slow one is first.
 - Mirrors: a request has a list of URLs, the same file on each mirror,
   in order of preference. The files wait in one pool, in request order
   (largest first), and each connection's thread takes the first file it
