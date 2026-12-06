@@ -497,9 +497,14 @@ are in BUGS.md.
   design is in WORKERS.md). The supervisor sends items (a path, and
   what continues a file), keeping at most two unanswered, so the worker
   has the next file at hand without a round trip and sending never
-  blocks. The worker answers each in order with a start (the length,
-  a validator, `Last-Modified` and `ETag`), the body in chunks and an
-  end. One supervisor thread per worker reads this, writes the file
+  blocks. The second is sent only once the body under way is expected
+  to end within 20 ms at the rate it has come (`Job::ending`; at once
+  if its length is unknown): the worker can't use it sooner, and a file
+  sent early to a slow connection waits there while others are free,
+  and can end the download alone (with 60 files of 8 MB, up to 1.5 s
+  after the other mirrors were done). The worker answers each in order
+  with a start (the length, a validator, `Last-Modified` and `ETag`),
+  the body in chunks and an end. One supervisor thread per worker reads this, writes the file
   and counts the bytes itself; a length the worker reports only serves
   to fail early when it is over the limit.
 - A worker lives as long as its connection. When the server closes it,

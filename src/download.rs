@@ -67,8 +67,15 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 /// Files a worker has been sent and not yet answered, at most. With two,
 /// the worker has the next file at hand when it finishes one, so there is
 /// no round trip per file, and both always fit in the socket's buffer, so
-/// sending them never blocks.
+/// sending them never blocks. The second is sent only when the first is
+/// about to end ([`Job::ending`]).
 const WINDOW: usize = 2;
+
+/// How soon a body must be expected to end, in seconds, for its worker
+/// to be sent the next file: more than a round trip between supervisor
+/// and worker, and short, as the file is then tied to this connection
+/// although another might be free sooner.
+const LEAD: f64 = 0.02;
 
 /// How many downloads run at once, and where. Each download is a
 /// connection with a worker of its own.
@@ -244,6 +251,8 @@ struct Job<S> {
     conditional: bool,
     /// Whether the worker has started the body for that request.
     started: bool,
+    /// When it did, and `received` then.
+    started_at: Option<(Instant, u64)>,
 }
 
 impl<S: Sink> Job<S> {
@@ -266,6 +275,7 @@ impl<S: Sink> Job<S> {
             resuming: false,
             conditional: false,
             started: false,
+            started_at: None,
         }
     }
 
@@ -294,6 +304,7 @@ impl<S: Sink> Job<S> {
         self.resuming = resume.is_some();
         self.conditional = unless.is_some();
         self.started = false;
+        self.started_at = None;
         Item {
             path: self.url().path.clone(),
             resume,
@@ -311,6 +322,7 @@ impl<S: Sink> Job<S> {
                 self.resuming,
                 "worker continued a file that it was to fetch from the beginning"
             );
+            self.started_at = Some((Instant::now(), self.received));
             return Ok(());
         }
         // From the beginning: the first request, one that had nothing to
@@ -334,6 +346,7 @@ impl<S: Sink> Job<S> {
                 .filter(|v| v.len() <= max)
                 .map(|v| sanitize(&v, false))
         };
+        self.started_at = Some((Instant::now(), self.received));
         self.length = start.length;
         self.validator = start.validator;
         self.last_modified = keep(start.last_modified, MAX_LAST_MODIFIED);
@@ -353,6 +366,27 @@ impl<S: Sink> Job<S> {
         let progress = self.received > self.most;
         self.most = self.most.max(self.received);
         Ok(progress)
+    }
+
+    /// Whether the body is expected to end within [`LEAD`] at the rate it
+    /// has come so far, so that the worker should have the next file.
+    /// Not before: requests aren't pipelined, so the worker can't use it
+    /// sooner, and a file sent to a slow connection early could wait there
+    /// while others are free (and end the download alone). Bodies of
+    /// unknown length always count as ending.
+    fn ending(&self) -> bool {
+        let Some((at, from)) = self.started_at else {
+            return false;
+        };
+        let Some(length) = self.length else {
+            return true;
+        };
+        let left = length.saturating_sub(self.received) as f64;
+        if left == 0.0 {
+            return true;
+        }
+        let rate = (self.received - from) as f64 / at.elapsed().as_secs_f64();
+        left <= rate * LEAD
     }
 
     /// The body is complete.
@@ -1198,7 +1232,12 @@ fn serve<S: Sink>(
         if stopping && !window.front().is_some_and(|job| job.started) {
             return Ok(Ended::Stopped);
         }
-        while open && !stopping && !moving && window.len() < WINDOW {
+        while open
+            && !stopping
+            && !moving
+            && window.len() < WINDOW
+            && window.front().is_none_or(Job::ending)
+        {
             let next = mine.pop_front().or_else(|| {
                 let mut stage = shared.lock();
                 moving = stage.move_from(mirror);

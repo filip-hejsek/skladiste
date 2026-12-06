@@ -32,6 +32,8 @@ far: the status mailbox.
   window of items outstanding per worker (two: the worker has the next
   item at hand while the supervisor reacts to a result, so there is no
   round trip per item), and a window always fits in the socket buffer.
+  The download stage sends the second only when the first is about to
+  end (DECISIONS.md, Downloads), since its worker can't start it sooner.
   A short window also leaves the assignment of items to workers open
   until the last moment (fallback, download order, whichever mirror is
   free).

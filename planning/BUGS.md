@@ -25,6 +25,15 @@ are in TODO.md.
 - Paths and symlink targets that aren't valid UTF-8 are rejected.
 - Sub-second mtimes from PAX headers are dropped.
 
+## Downloads
+
+- A file under way on a slow connection can end the download alone,
+  after the others are done: TCP shares the link unevenly, and a
+  connection left alone keeps the window of its share; with a slow
+  mirror, its last file can take longer than the others' together.
+  Fixing it needs another connection to take over or duplicate a file
+  under way (WORKERS.md, Fallback).
+
 ## Installation
 
 - `skl run` doesn't report changes to the image's root directory itself
