@@ -1,15 +1,17 @@
 //! Building an image with package code: install scriptlets and hooks run,
-//! and what they change is kept as a synthetic package and reused.
-//! Skipped when the cargo target directory is not on btrfs.
+//! and what they change is kept as a synthetic package and reused; so is
+//! what an image spec's `run` changes. Skipped when the cargo target
+//! directory is not on btrfs.
 
 use std::fs::{self, File};
 use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use skladiste::arch::scripts::{self, Code, SYNTHETIC_NAME, ScriptsSection};
+use skladiste::arch::scripts::{self, Built, Code, SYNTHETIC_NAME, ScriptsSection};
 use skladiste::arch::{self, SECTION};
-use skladiste::manifest::Hash;
+use skladiste::image::{self, FileSpec, Outcome, RunStep, Step};
+use skladiste::manifest::{EntryKind, Hash};
 use skladiste::store::Store;
 use skladiste::worker::Workers;
 use tar::{EntryType, Header};
@@ -163,10 +165,29 @@ const HOOK: &str = "[Trigger]\nOperation = Install\nType = Path\nTarget = etc/ap
 
 /// Build the image `name` in `dir` from `ids`.
 fn build(store: &Store, dir: &Path, name: &str, ids: &[Hash], rerun: bool) -> Code {
+    build_then(store, dir, name, ids, &[], rerun).code
+}
+
+/// Build the image `name` in `dir` from `ids`, then run the steps `then`.
+fn build_then(
+    store: &Store,
+    dir: &Path,
+    name: &str,
+    ids: &[Hash],
+    then: &[&dyn Step],
+    rerun: bool,
+) -> Built {
     let parent = File::open(dir).unwrap();
-    scripts::build(&workers(), store, ids, parent.as_fd(), name.as_ref(), rerun)
-        .unwrap()
-        .code
+    scripts::build(
+        &workers(),
+        store,
+        ids,
+        then,
+        parent.as_fd(),
+        name.as_ref(),
+        rerun,
+    )
+    .unwrap()
 }
 
 fn import(store: &Store, path: &Path) -> Hash {
@@ -207,11 +228,16 @@ fn package_code_runs_once() {
     let (base, app) = (import(&store, &base), import(&store, &app));
     // Given in the wrong order: base goes first, as app depends on it.
     let ids = [app, base];
-    let Code::Ran(ran) = build(&store, dir, "img", &ids, false) else {
+    let Code::Ran {
+        scripts,
+        hooks,
+        ran,
+    } = build(&store, dir, "img", &ids, false)
+    else {
         panic!("no code ran");
     };
     assert!(ran.status.success(), "{:?}", ran.status);
-    assert_eq!((ran.scripts, ran.hooks), (1, 1));
+    assert_eq!((scripts, hooks), (1, 1));
     let img = dir.join("img");
     assert_eq!(
         fs::read_to_string(img.join("etc/app-version")).unwrap(),
@@ -264,8 +290,121 @@ fn package_code_runs_once() {
     }
     // Unless asked to run the code again.
     let rerun = build(&store, dir, "img3", &ids, true);
-    assert!(matches!(rerun, Code::Ran(_)), "{rerun:?}");
+    assert!(matches!(rerun, Code::Ran { .. }), "{rerun:?}");
     // Packages without code have none to run.
     let none = build(&store, dir, "img4", &[base], false);
     assert!(matches!(none, Code::None), "{none:?}");
+}
+
+#[test]
+fn image_spec_files_and_run() {
+    let Some(tmp) = btrfs_tempdir() else { return };
+    let dir = tmp.path();
+    let store = Store::init_path(&dir.join("store")).unwrap();
+    let base = make_package(dir, "base", "", &shell_items());
+    let app = make_package(
+        dir,
+        "app",
+        "depend = base\n",
+        &[
+            Item::Dir("usr/share".into()),
+            Item::Dir("usr/share/libalpm".into()),
+            Item::Dir("usr/share/libalpm/hooks".into()),
+            Item::File(
+                "usr/share/libalpm/hooks/app.hook".into(),
+                0o644,
+                HOOK.as_bytes().to_vec(),
+            ),
+        ],
+    );
+    let (base, app) = (import(&store, &base), import(&store, &app));
+    let src = dir.join("src");
+    fs::create_dir(&src).unwrap();
+    fs::write(src.join("conf"), "native\n").unwrap();
+    let spec = |dest: &str| FileSpec {
+        dest: dest.into(),
+        from: "conf".into(),
+        mode: Some(0o600),
+        owner: 0,
+        group: 0,
+    };
+    let open = |path: &Path| Ok(File::open(src.join(path))?);
+    let files = image::files_package(&store, &[spec("/etc/app/conf")], &open).unwrap();
+    let paths: Vec<_> = files
+        .entries
+        .iter()
+        .map(|e| (e.path.as_str(), e.mode, matches!(e.kind, EntryKind::Dir)))
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            ("etc", 0o755, true),
+            ("etc/app", 0o755, true),
+            ("etc/app/conf", 0o600, false)
+        ]
+    );
+    let files = store.add_package(&files).unwrap();
+    // The files package comes after the Arch packages, whatever the order
+    // given, and its paths trigger hooks.
+    let ids = [files, app, base];
+    // The image has only bash: no cp or date. The random number tells runs
+    // apart.
+    let run = RunStep {
+        command: "while read -r l; do echo \"$l\"; done < /etc/hook-targets > /etc/seen; \
+                  echo $RANDOM$RANDOM > /etc/ran",
+    };
+    let built = build_then(&store, dir, "img", &ids, &[&run], false);
+    assert!(matches!(built.code, Code::Ran { .. }), "{:?}", built.code);
+    let [Outcome::Ran(ran)] = &built.then[..] else {
+        panic!("run didn't run: {:?}", built.then);
+    };
+    assert!(ran.status.success(), "{:?}", ran.status);
+    let img = dir.join("img");
+    assert_eq!(
+        fs::read_to_string(img.join("etc/app/conf")).unwrap(),
+        "native\n"
+    );
+    assert_eq!(
+        fs::read_to_string(img.join("etc/seen")).unwrap(),
+        "etc/app/\netc/app/conf\n"
+    );
+    let synthetic = store.load_package(&ran.synthetic).unwrap();
+    assert_eq!(synthetic.name, image::RUN_NAME);
+    let ran_at = fs::read(img.join("etc/ran")).unwrap();
+
+    // The same again: both results are installed, so `run` doesn't run.
+    let again = build_then(&store, dir, "img2", &ids, &[&run], false);
+    assert!(matches!(again.code, Code::Reused(_)), "{:?}", again.code);
+    assert!(
+        matches!(again.then[..], [Outcome::Reused(id)] if id == ran.synthetic),
+        "{:?}",
+        again.then
+    );
+    assert_eq!(fs::read(dir.join("img2/etc/ran")).unwrap(), ran_at);
+
+    // Another command runs only `run` again.
+    let other = RunStep {
+        command: "echo other > /etc/ran",
+    };
+    let built = build_then(&store, dir, "img3", &ids, &[&other], false);
+    assert!(matches!(built.code, Code::Reused(_)), "{:?}", built.code);
+    assert!(
+        matches!(built.then[..], [Outcome::Ran(_)]),
+        "{:?}",
+        built.then
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("img3/etc/ran")).unwrap(),
+        "other\n"
+    );
+
+    // A failed run isn't recorded: the next build runs it again.
+    let fails = RunStep { command: "exit 3" };
+    for name in ["img4", "img5"] {
+        let built = build_then(&store, dir, name, &ids, &[&fails], false);
+        let [Outcome::Ran(ran)] = &built.then[..] else {
+            panic!("run didn't run: {:?}", built.then);
+        };
+        assert_eq!(ran.status.code(), Some(3));
+    }
 }

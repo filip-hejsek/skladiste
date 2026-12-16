@@ -1240,6 +1240,7 @@ mod tests {
         let spec = BuildSpec {
             packages: vec![id1],
             runner: "test 1".into(),
+            code: None,
         };
         let spec = store.add_build_spec(&spec).unwrap();
         assert_eq!(store.synthetic(&spec).unwrap(), None);

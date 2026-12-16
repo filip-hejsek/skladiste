@@ -21,6 +21,7 @@ use skladiste::store::{InUse, NotAStore, Store, VersionProblem, WrongVersion, gc
 use skladiste::worker::Workers;
 
 pub(crate) mod arch;
+pub(crate) mod image;
 
 #[derive(Parser)]
 #[command(name = "skl", about = "Content-addressed package manager on btrfs")]
@@ -111,6 +112,8 @@ enum Command {
     },
     /// Arch Linux packages: repos, importing, and building images.
     Arch(arch::ArchArgs),
+    /// Images built from image specs.
+    Image(image::ImageArgs),
     /// Manage repos of all package formats.
     Repo {
         #[command(subcommand)]
@@ -234,6 +237,7 @@ pub(crate) fn run(cli: Cli) -> Result<ExitCode> {
             );
         }
         Command::Arch(args) => arch::run(args, &workers, &store()?, jobs)?,
+        Command::Image(args) => image::run(args, &workers, &store()?, jobs)?,
         Command::Repo {
             command: RepoCommand::List,
         } => {

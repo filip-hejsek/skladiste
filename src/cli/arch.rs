@@ -16,9 +16,10 @@ use skladiste::arch::packages::{
     self, Chosen, Context, Event, Imported, LocalFile, LocalPackage, Source,
 };
 use skladiste::arch::repo::{self, LOCAL_REPO as LOCAL, repo_id};
-use skladiste::arch::scripts::{self, Code};
+use skladiste::arch::scripts::{self, Built, Code};
 use skladiste::arch::verify::{KeyringFiles, Verifier};
 use skladiste::http::Url;
+use skladiste::manifest::Hash;
 use skladiste::resolve::Target;
 use skladiste::store::Store;
 use skladiste::worker::Workers;
@@ -263,60 +264,23 @@ pub(crate) fn run(
             repos,
             packages,
         } => {
-            if output.symlink_metadata().is_ok() {
-                bail!("{} already exists", output.display());
-            }
-            let (parent, name) = open_parent(&output)?;
-            let repos = repos
-                .iter()
-                .map(|r| repo_id(r))
-                .collect::<Result<Vec<_>>>()?;
-            let targets = packages
-                .iter()
-                .map(|arg| parse_target(arg, &repos))
-                .collect::<Result<Vec<_>>>()?;
-            let sources = load_sources(workers, store, &repos, sync_first, jobs)?;
-            let chosen = packages::choose(&sources, &targets)?;
-            eprintln!(
-                "resolved {} packages ({} requested)",
-                chosen.len(),
-                targets.len()
-            );
-            let packages = match packages::all_local(&chosen) {
-                Some(packages) => packages,
-                None => with_verifier(workers, store, jobs, |verifier| {
-                    let ctx = context(workers, store, verifier, jobs);
-                    packages::get_packages(&ctx, &chosen, fetch)
-                })?,
+            let (parent, name) = open_output(&output)?;
+            let get = Get {
+                sync: sync_first,
+                fetch,
             };
+            let packages = get_packages(workers, store, &repos, &packages, get, jobs)?;
             let built = scripts::build(
                 workers,
                 store,
                 &packages,
+                &[],
                 parent.as_fd(),
                 name,
                 rerun_scripts,
             )
             .with_context(|| format!("building {}", output.display()))?;
-            let r = built.report;
-            eprintln!(
-                "built {}: {} files, {} dirs, {} symlinks, {} hard links",
-                output.display(),
-                r.files,
-                r.dirs,
-                r.symlinks,
-                r.hardlinks
-            );
-            if r.chown_failures > 0 {
-                eprintln!(
-                    "warning: could not set owner of {} entries (try running as root or in a user namespace)",
-                    r.chown_failures
-                );
-            }
-            if r.xattr_failures > 0 {
-                eprintln!("warning: could not set {} xattrs", r.xattr_failures);
-            }
-            report_code(&built.code);
+            report_built(&output, &built, "--rerun-scripts");
         }
         ArchCommand::Local {
             command: LocalCommand::List,
@@ -477,21 +441,85 @@ fn load_sources(
     Ok(sources)
 }
 
-/// Report what a build did about package code.
-fn report_code(code: &Code) {
-    match code {
+/// How [`get_packages`] gets packages.
+#[derive(Clone, Copy)]
+pub(crate) struct Get {
+    /// Sync the repos first.
+    pub(crate) sync: bool,
+    /// Download packages that aren't in the store yet.
+    pub(crate) fetch: bool,
+}
+
+/// The ids of the packages `targets` (`NAME` or `REPO/NAME`) from `repos`
+/// (names or ids), with their dependencies, imported into the store.
+pub(crate) fn get_packages(
+    workers: &Workers,
+    store: &Store,
+    repos: &[String],
+    targets: &[String],
+    get: Get,
+    jobs: NonZeroUsize,
+) -> Result<Vec<Hash>> {
+    let repos = repos
+        .iter()
+        .map(|r| repo_id(r))
+        .collect::<Result<Vec<_>>>()?;
+    let targets = targets
+        .iter()
+        .map(|arg| parse_target(arg, &repos))
+        .collect::<Result<Vec<_>>>()?;
+    let sources = load_sources(workers, store, &repos, get.sync, jobs)?;
+    let chosen = packages::choose(&sources, &targets)?;
+    eprintln!(
+        "resolved {} packages ({} requested)",
+        chosen.len(),
+        targets.len()
+    );
+    match packages::all_local(&chosen) {
+        Some(packages) => Ok(packages),
+        None => with_verifier(workers, store, jobs, |verifier| {
+            let ctx = context(workers, store, verifier, jobs);
+            packages::get_packages(&ctx, &chosen, get.fetch)
+        }),
+    }
+}
+
+/// Report what a build of `output` did; `rerun` is the option that runs
+/// code again.
+pub(crate) fn report_built(output: &Path, built: &Built, rerun: &str) {
+    let r = &built.report;
+    eprintln!(
+        "built {}: {} files, {} dirs, {} symlinks, {} hard links",
+        output.display(),
+        r.files,
+        r.dirs,
+        r.symlinks,
+        r.hardlinks
+    );
+    if r.chown_failures > 0 {
+        eprintln!(
+            "warning: could not set owner of {} entries (try running as root or in a user namespace)",
+            r.chown_failures
+        );
+    }
+    if r.xattr_failures > 0 {
+        eprintln!("warning: could not set {} xattrs", r.xattr_failures);
+    }
+    match &built.code {
         Code::None => {}
         Code::Reused(id) => eprintln!(
             "installed what install scripts and hooks changed in an earlier build ({id}); \
-             use --rerun-scripts to run them again"
+             use {rerun} to run them again"
         ),
-        Code::Ran(ran) => {
+        Code::Ran {
+            scripts,
+            hooks,
+            ran,
+        } => {
             let (added, modified, removed) = ran.changes;
             eprintln!(
-                "ran {} install scripts and {} hooks: {added} added, {modified} modified, \
-                 {removed} removed; {} new blobs ({:.1} MiB)",
-                ran.scripts,
-                ran.hooks,
+                "ran {scripts} install scripts and {hooks} hooks: {added} added, {modified} \
+                 modified, {removed} removed; {} new blobs ({:.1} MiB)",
                 ran.stats.new_blobs,
                 mib(ran.stats.new_bytes)
             );
@@ -506,6 +534,15 @@ fn report_code(code: &Code) {
             }
         }
     }
+}
+
+/// Check that `output` doesn't exist, and open the directory it would be
+/// in: see [`open_parent`].
+pub(crate) fn open_output(output: &Path) -> Result<(OwnedFd, &OsStr)> {
+    if output.symlink_metadata().is_ok() {
+        bail!("{} already exists", output.display());
+    }
+    open_parent(output)
 }
 
 /// The directory `path` is in, opened, and the last component of `path`.

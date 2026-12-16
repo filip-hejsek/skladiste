@@ -8,6 +8,7 @@ mod dir;
 pub mod download;
 mod fds;
 pub mod http;
+pub mod image;
 pub mod install;
 pub mod jobs;
 pub mod manifest;

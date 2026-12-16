@@ -28,7 +28,9 @@ are in BUGS.md.
   are its subcommand's. Rejected: flat commands (`skl
   build`), which give the generic verbs to Arch; core verbs that
   dispatch to a frontend by the repo's format, premature with one
-  frontend (and a build can't mix formats).
+  frontend (and a build can't mix formats). Images built from image specs,
+  which can mix formats, are `skl image build`, a group of its own that
+  later image commands (records, export) can join.
 - Code: `src/main.rs` only starts a worker or the CLI, `src/cli.rs` has
   the global options, core commands and helpers shared by commands,
   `src/cli/<frontend>.rs` a frontend's commands (under `cli/`, since
@@ -767,6 +769,48 @@ are in BUGS.md.
 - Unprivileged users can delete an image with `rm -rf` (an empty
   subvolume can be removed with `rmdir`); `btrfs subvolume delete`
   needs privileges.
+- An image is built from packages and then steps of code
+  (`image::build`, `image::Step`): Arch package code, then an image
+  spec's `run`. Each step runs in one `run::run_captured` and becomes a
+  synthetic package (an overlay), cached under a build spec of all
+  packages installed before it (including earlier steps' overlays), its
+  runner and, for `run`, the command (`BuildSpec::code`, left out of the
+  body when absent so Arch's specs kept their ids). A build installs the
+  overlays of the longest cached prefix of steps with the packages and
+  runs only the rest, so overlays are ordered by step. A step that fails
+  isn't recorded; later steps still run.
+
+## Image specs
+
+A temporary format, so that images can be described in a file before the
+harder questions (TODO.md, Image specs) are settled. It will be removed
+when the real design is done, without compatibility; nothing else should
+build on it. The steps of `image::build` (Images) aren't part of it.
+
+- A TOML file, built with `skl image build SPEC -o DIR`: one image per
+  spec. `[arch]` has `repos` and `packages`, resolved as `skl arch build`
+  does from the latest syncs; `[[files]]` lists local files; `run` is a
+  shell command, run last with `/bin/sh -c` from the image, as `skl run`
+  runs programs. Tables other than `files` are package formats' (a
+  frontend reads its own); an unknown one is an error.
+- Files: `dest` (absolute in the image), `from` (relative to the spec's
+  directory; the CLI opens it, the library gets an opener), and
+  optionally `mode`, `owner`, `group` (numeric: the image's `/etc/passwd`
+  isn't known when the package is made; default 0). Each file is listed,
+  without recursion, so nothing gets into the image by accident.
+  Directories are implicit, root's with mode 0755; owning them is left to
+  `run`. They become one native package, `@image/files`, without
+  sections.
+- A file without `mode` must have mode 0644 or 0755: modes from a
+  checkout depend on the umask, and silently taking only the exec bit
+  would turn a deliberate 0600 into 0644. Mtimes are 0, so the package
+  depends only on the spec and the contents.
+- Native packages are installed after the Arch packages and their paths
+  trigger hooks (`Path` targets), so a native file can change what hooks
+  produce. The cost: package code's build spec includes the files
+  package, so changing any local file runs all package code again.
+- Users, subuids and capabilities are set in `run`; `/etc/subuid` can't
+  be a file of the files package, since `shadow` owns it (a conflict).
 
 ## Changes by package code
 

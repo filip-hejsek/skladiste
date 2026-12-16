@@ -1,10 +1,11 @@
-//! Build specs: what goes into an image before package code runs, as the
-//! input of that code.
+//! Build specs: what goes into an image before a step of code runs in
+//! it, as the input of that code.
 //!
 //! A build spec is an object ([`crate::object`]) with the ids of the
-//! packages in the order they are installed and the version of the way
-//! skl runs package code ([`BuildSpec::runner`]). The store keeps the
-//! synthetic package that running the code made for a spec
+//! packages in the order they are installed, the version of the way skl
+//! runs the code ([`BuildSpec::runner`]) and, when the packages don't
+//! determine the code, the code itself ([`BuildSpec::code`]). The store
+//! keeps the synthetic package that running the code made for a spec
 //! ([`Store::synthetic`](crate::store::Store::synthetic)), so building the
 //! same list again gives the same image without running the code again.
 
@@ -19,10 +20,13 @@ use crate::object::{Index, Object, Ref, Refs};
 pub struct BuildSpec {
     /// Package ids, in the order they are installed.
     pub packages: Vec<Hash>,
-    /// The frontend's name for the way it runs package code (e.g.
-    /// `arch 1`), changed whenever the environment or the order of the
-    /// code changes, so that earlier results aren't reused.
+    /// The name for the way the code runs (e.g. `arch 1`), changed
+    /// whenever its environment or order changes, so that earlier results
+    /// aren't reused.
     pub runner: String,
+    /// The code, if the packages don't determine it, such as the command
+    /// of an image spec's `run`. Package code (`arch 1`) has none.
+    pub code: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -30,6 +34,8 @@ pub struct BuildSpec {
 struct Stored {
     packages: Vec<Index>,
     runner: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    code: Option<String>,
 }
 
 impl BuildSpec {
@@ -44,6 +50,7 @@ impl BuildSpec {
         let body = serde_json::to_value(Stored {
             packages,
             runner: self.runner.clone(),
+            code: self.code.clone(),
         })?;
         Ok((refs, body))
     }
@@ -60,6 +67,7 @@ impl BuildSpec {
         Ok(BuildSpec {
             packages,
             runner: stored.runner,
+            code: stored.code,
         })
     }
 }
@@ -71,14 +79,33 @@ mod tests {
     #[test]
     fn roundtrip() {
         let id = |s: &str| Hash::from(blake3::hash(s.as_bytes()));
+        for code in [None, Some("true".to_owned())] {
+            let spec = BuildSpec {
+                packages: vec![id("a"), id("b"), id("a")],
+                runner: "test 1".into(),
+                code,
+            };
+            let (refs, body) = spec.to_object().unwrap();
+            let data = crate::object::encode(refs.as_slice(), &body).unwrap();
+            let obj = crate::object::decode(&data).unwrap();
+            assert_eq!(obj.refs, [Ref::Object(id("a")), Ref::Object(id("b"))]);
+            assert_eq!(BuildSpec::from_object(&obj).unwrap(), spec);
+        }
+    }
+
+    /// Specs without code keep the body they had before `code` existed,
+    /// so their ids, which name the synthetic cache's entries, stay.
+    #[test]
+    fn no_code_isnt_written() {
         let spec = BuildSpec {
-            packages: vec![id("a"), id("b"), id("a")],
-            runner: "test 1".into(),
+            packages: vec![],
+            runner: "arch 1".into(),
+            code: None,
         };
-        let (refs, body) = spec.to_object().unwrap();
-        let data = crate::object::encode(refs.as_slice(), &body).unwrap();
-        let obj = crate::object::decode(&data).unwrap();
-        assert_eq!(obj.refs, [Ref::Object(id("a")), Ref::Object(id("b"))]);
-        assert_eq!(BuildSpec::from_object(&obj).unwrap(), spec);
+        let (_, body) = spec.to_object().unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({"packages": [], "runner": "arch 1"})
+        );
     }
 }

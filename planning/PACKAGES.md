@@ -213,7 +213,9 @@ questions are at the end.
   `@arch/scripts` and its version empty.
 - Reuse: the inputs of package code are a build spec, an object
   with the ordered package ids and the version of the way skl runs the
-  code (bumped when the environment or order changes). A cache entry
+  code (bumped when the environment or order changes). Package code is
+  the first step of `image::build`; an image spec's `run` is a step
+  after it, cached the same way (Images in DECISIONS.md). A cache entry
   `synthetic/<spec id>` holds the id of the synthetic package made from
   it. A build whose spec has an entry installs that package instead of
   running the code again, so building the same list twice gives the
@@ -248,8 +250,8 @@ questions are at the end.
 
 ## Open
 
-- Whether `removed` entries and overlays need an order among several
-  overlays (only one per build now).
+- Several overlays are installed in the order of the steps that made
+  them; whether frontends need another order is open.
 - How an upgrade reuses parts of an image: with one synthetic package
   per build, any change of the package list runs all package code
   again.

@@ -3,13 +3,17 @@
 //! packages trigger.
 //!
 //! The packages are installed in dependency order, then all package code
-//! runs in the image in one [`run::run_captured`], as a shell script that
-//! skl writes ([`Plan::driver`]): each package's `pre_install` and
+//! runs in the image as one step of [`image::build`], as a shell script
+//! that skl writes ([`Plan::driver`]): each package's `pre_install` and
 //! `post_install`, in the same order, then the `PostTransaction` hooks
 //! by name. What the code changed becomes one synthetic package, an
 //! overlay, recorded for the build's spec ([`crate::spec`]), so that a
 //! build of the same packages installs it instead of running the code
 //! again.
+//!
+//! Packages of other formats (without an Arch section) can be built with
+//! Arch packages: they are installed after them, have no code, and their
+//! paths trigger hooks as Arch packages' do.
 //!
 //! This differs from pacman, which runs a package's scriptlet right after
 //! extracting it, before later packages are there, and `pre_install`
@@ -17,25 +21,21 @@
 //! hooks from the system before installing, and a new image has none.
 
 use std::ffi::{OsStr, OsString};
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::process::ExitStatus;
+use std::os::fd::{AsFd, BorrowedFd};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::arch::hooks::{self, Hook, When};
 use crate::arch::{ArchSection, SECTION, repo, version};
-use crate::btrfs;
-use crate::diff::{self, Change};
-use crate::dir::open_dir;
 use crate::fds;
+use crate::image::{self, Outcome, Ran, Step, Synthetic};
 use crate::install;
 use crate::manifest::{EntryKind, Hash, Package, Section};
 use crate::resolve;
-use crate::run::{self, Options};
-use crate::spec::BuildSpec;
+use crate::run::Options;
 use crate::store::Store;
-use crate::worker::{ImportStats, Workers};
+use crate::worker::Workers;
 
 /// The version of the way package code runs, part of each build spec:
 /// change it whenever the environment or the order of the code changes.
@@ -77,21 +77,24 @@ pub struct Plan<'a> {
 
 impl<'a> Plan<'a> {
     /// The package code of `packages`, which are in the order they are
-    /// installed.
+    /// installed. Packages without an Arch section have no code, but
+    /// trigger hooks.
     pub fn new(packages: &'a [Package]) -> Result<Plan<'a>> {
         let mut scripts = Vec::new();
         let mut all_hooks = Vec::new();
         let mut installed = Vec::new();
         for pkg in packages {
-            let section = ArchSection::of(pkg)?;
-            if let Some(index) = section.install {
-                scripts.push(Script {
-                    name: &pkg.name,
-                    version: &pkg.version,
-                    install: *pkg.sections[SECTION].blob(index)?,
-                });
+            if pkg.sections.contains_key(SECTION) {
+                let section = ArchSection::of(pkg)?;
+                if let Some(index) = section.install {
+                    scripts.push(Script {
+                        name: &pkg.name,
+                        version: &pkg.version,
+                        install: *pkg.sections[SECTION].blob(index)?,
+                    });
+                }
+                all_hooks.push(section.hooks);
             }
-            all_hooks.push(section.hooks);
             let paths = pkg
                 .entries
                 .iter()
@@ -206,13 +209,17 @@ fn quote(s: &str) -> String {
 }
 
 /// The order in which to install `packages`: dependencies first (see
-/// [`resolve::install_order`]), by their Arch sections.
+/// [`resolve::install_order`]), by their Arch sections. Packages without
+/// one come after the Arch packages, in the order given.
 pub fn install_order(packages: &[Package]) -> Result<Vec<usize>> {
-    let candidates = packages
+    let (arch, other): (Vec<usize>, Vec<usize>) =
+        (0..packages.len()).partition(|&i| packages[i].sections.contains_key(SECTION));
+    let candidates = arch
         .iter()
-        .map(repo::package_candidate)
+        .map(|&i| repo::package_candidate(&packages[i]))
         .collect::<Result<Vec<_>>>()?;
-    Ok(resolve::install_order(&candidates, version::vercmp))
+    let order = resolve::install_order(&candidates, version::vercmp);
+    Ok(order.into_iter().map(|i| arch[i]).chain(other).collect())
 }
 
 /// What [`build`] did about package code.
@@ -223,27 +230,14 @@ pub enum Code {
     /// The synthetic package of an earlier build with the same spec was
     /// installed.
     Reused(Hash),
-    /// The code ran.
-    Ran(Box<Ran>),
-}
-
-/// What running package code did.
-#[derive(Debug)]
-pub struct Ran {
-    /// The synthetic package made from the changes.
-    pub synthetic: Hash,
-    /// The number of scriptlets and of hooks that ran.
-    pub scripts: usize,
-    pub hooks: usize,
-    /// The driver's exit status: failure if any code failed (the failures
-    /// were reported on stderr). Then the synthetic package isn't
-    /// recorded for reuse.
-    pub status: ExitStatus,
-    /// Entries added, modified and removed.
-    pub changes: (usize, usize, usize),
-    /// New file contents added to the store.
-    pub stats: ImportStats,
-    pub snapshot_removal: btrfs::Removal,
+    /// The code ran: the number of scriptlets and of hooks, and what it
+    /// did. If any code failed (the failures were reported on stderr), the
+    /// synthetic package isn't recorded for reuse.
+    Ran {
+        scripts: usize,
+        hooks: usize,
+        ran: Box<Ran>,
+    },
 }
 
 /// What [`build`] did.
@@ -251,18 +245,23 @@ pub struct Ran {
 pub struct Built {
     pub report: install::Report,
     pub code: Code,
+    /// What became of the steps after package code, in order.
+    pub then: Vec<Outcome>,
 }
 
 /// Build a new image named `name` in the directory `parent` from the
-/// packages with ids `ids`: install them in dependency order, then their
-/// package code's synthetic package, which is reused from an earlier build
-/// with the same build spec unless `rerun`, and otherwise made by running
-/// the code. A synthetic package is recorded for reuse only if all code
+/// packages with ids `ids` (see [`image::build`]): install them in
+/// dependency order (see [`install_order`]), run their package code,
+/// then the steps `then`. Package code's synthetic package is reused
+/// from an earlier build with the same build spec unless `rerun`, and
+/// otherwise made by running the code; the same goes for each step
+/// after it. A synthetic package is recorded for reuse only if all code
 /// succeeded.
 pub fn build(
     workers: &Workers,
     store: &Store,
     ids: &[Hash],
+    then: &[&dyn Step],
     parent: BorrowedFd,
     name: &OsStr,
     rerun: bool,
@@ -276,102 +275,82 @@ pub fn build(
     let mut packages: Vec<Option<Package>> = packages.into_iter().map(Some).collect();
     let packages: Vec<Package> = order.iter().map(|&i| packages[i].take().unwrap()).collect();
     let plan = Plan::new(&packages)?;
-    if plan.is_empty() {
-        let report = install::build(workers, store, &ids, parent, name)?;
-        return Ok(Built {
-            report,
-            code: Code::None,
-        });
+    let mut steps: Vec<&dyn Step> = Vec::new();
+    if !plan.is_empty() {
+        steps.push(&plan);
     }
-    let spec = store.add_build_spec(&BuildSpec {
-        packages: ids.clone(),
-        runner: RUNNER.to_owned(),
-    })?;
-    if !rerun && let Some(synthetic) = store.synthetic(&spec)? {
-        let mut all = ids;
-        all.push(synthetic);
-        let report = install::build(workers, store, &all, parent, name)?;
-        return Ok(Built {
-            report,
-            code: Code::Reused(synthetic),
-        });
-    }
-    let report = install::build(workers, store, &ids, parent, name)?;
-    let image = open_dir(parent, name).context("opening the new image")?;
-    let ran = run_code(workers, store, &plan, image)?;
-    if ran.status.success() {
-        store.save_synthetic(&spec, &ran.synthetic)?;
-    }
+    steps.extend_from_slice(then);
+    let mut built = image::build(workers, store, &ids, &steps, parent, name, rerun)?;
+    let code = if plan.is_empty() {
+        Code::None
+    } else {
+        match built.steps.remove(0) {
+            Outcome::Reused(id) => Code::Reused(id),
+            Outcome::Ran(ran) => {
+                let (scripts, hooks) = plan.counts();
+                Code::Ran {
+                    scripts,
+                    hooks,
+                    ran,
+                }
+            }
+        }
+    };
     Ok(Built {
-        report,
-        code: Code::Ran(Box::new(ran)),
+        report: built.report,
+        code,
+        then: built.steps,
     })
 }
 
-/// Run the code of `plan` in the image whose root is `image`, and save
-/// what it changed as a synthetic package.
-fn run_code(workers: &Workers, store: &Store, plan: &Plan, image: OwnedFd) -> Result<Ran> {
-    let driver = fds::holding("skl-driver", plan.driver().as_bytes())?;
-    let scripts = plan
-        .scripts
-        .iter()
-        .map(|s| store.open_blob(&s.install))
-        .collect::<Result<Vec<_>>>()?;
-    let paths: Vec<String> = (0..scripts.len()).map(Plan::script_path).collect();
-    let driver_path = format!("{DIR}/run.sh");
-    let mut files = vec![(driver.as_fd(), driver_path.as_str())];
-    files.extend(
-        scripts
-            .iter()
-            .map(|f| f.as_fd())
-            .zip(paths.iter().map(String::as_str)),
-    );
-    let options = Options {
-        files: &files,
-        escape_output: true,
-    };
-    let captured = run::run_captured(
-        workers,
-        store,
-        image.as_fd(),
-        OsStr::new(SHELL),
-        &[OsString::from(&driver_path)],
-        &options,
-    )
-    .context("running package code")?;
-    let mut counts = (0, 0, 0);
-    for change in &captured.changes {
-        match change {
-            Change::Added(_) => counts.0 += 1,
-            Change::Modified(_) => counts.1 += 1,
-            Change::Removed(_) => counts.2 += 1,
-        }
+/// Package code as a step of an image's build.
+impl Step for Plan<'_> {
+    fn runner(&self) -> &str {
+        RUNNER
     }
-    let (entries, overlay) = diff::overlay(captured.changes);
-    let section = Section {
-        value: serde_json::to_value(plan.section())?,
-        blobs: vec![],
-    };
-    let synthetic = Package {
-        name: SYNTHETIC_NAME.to_owned(),
-        version: String::new(),
-        entries,
-        sections: [(SECTION.to_owned(), section)].into(),
-        overlay: Some(overlay),
-    };
-    let synthetic = store
-        .add_package(&synthetic)
-        .context("saving what package code changed")?;
-    let (scripts, hooks) = plan.counts();
-    Ok(Ran {
-        synthetic,
-        scripts,
-        hooks,
-        status: captured.status,
-        changes: counts,
-        stats: captured.stats,
-        snapshot_removal: captured.snapshot_removal,
-    })
+
+    fn code(&self) -> Option<&str> {
+        None
+    }
+
+    fn run(&self, workers: &Workers, store: &Store, image: BorrowedFd) -> Result<Ran> {
+        let driver = fds::holding("skl-driver", self.driver().as_bytes())?;
+        let scripts = self
+            .scripts
+            .iter()
+            .map(|s| store.open_blob(&s.install))
+            .collect::<Result<Vec<_>>>()?;
+        let paths: Vec<String> = (0..scripts.len()).map(Plan::script_path).collect();
+        let driver_path = format!("{DIR}/run.sh");
+        let mut files = vec![(driver.as_fd(), driver_path.as_str())];
+        files.extend(
+            scripts
+                .iter()
+                .map(|f| f.as_fd())
+                .zip(paths.iter().map(String::as_str)),
+        );
+        let options = Options {
+            files: &files,
+            escape_output: true,
+        };
+        let section = Section {
+            value: serde_json::to_value(self.section())?,
+            blobs: vec![],
+        };
+        image::capture(
+            workers,
+            store,
+            image,
+            OsStr::new(SHELL),
+            &[OsString::from(&driver_path)],
+            &options,
+            Synthetic {
+                name: SYNTHETIC_NAME.to_owned(),
+                sections: [(SECTION.to_owned(), section)].into(),
+            },
+        )
+        .context("running package code")
+    }
 }
 
 #[cfg(test)]

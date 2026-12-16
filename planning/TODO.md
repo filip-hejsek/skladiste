@@ -113,6 +113,26 @@ left of that design: image records (see Images).
 - Export to OCI images, or use podman's btrfs storage driver directly.
 - Upgrades and generations using subvolume snapshots, with rollback.
 
+## Image specs
+
+The current format (DECISIONS.md, Image specs) is temporary: design the
+real one and replace it. What the design needs to cover:
+
+- Fetched files (`url`, `sha256`), downloaded once with `--fetch` and
+  kept in the store by hash, instead of files prepared beforehand.
+- Packages built in a sandbox from other packages (a compiler and
+  sources), and npm packages laid out from a lockfile.
+- Layers or named images, so that a change to a local file doesn't run
+  all package code again: a files package in a layer above the Arch
+  packages. Open: whether native packages in a later layer trigger
+  hooks, and Arch packages in a later layer.
+- A lock file with the sync used per repo, so that a sync doesn't change
+  a spec's image (and run all code again) until the lock is updated.
+- Directory and symlink entries in `files`, with owned directories
+  (`/home/dev`); recursion over a directory.
+- Declarative users and file capabilities instead of `run`.
+- Arch dependencies of native packages (`nodejs` for an npm package).
+
 ## Store
 
 - GC (DECISIONS.md, Garbage collection): `downloads/` isn't collected,

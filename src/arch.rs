@@ -48,6 +48,19 @@ pub fn import(workers: &Workers, store: &Store, archive: File) -> Result<(Packag
     w.finish(result)
 }
 
+/// An image spec's `[arch]` table (see [`crate::image::Spec`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpecTable {
+    /// Repos to take packages from, in priority order, as `--repo` of
+    /// `skl arch build` gives them.
+    pub repos: Vec<String>,
+    /// Package names (`NAME` or `REPO/NAME`), installed with their
+    /// dependencies.
+    #[serde(default)]
+    pub packages: Vec<String>,
+}
+
 /// The name of Arch's section in package manifests.
 pub const SECTION: &str = "arch";
 
