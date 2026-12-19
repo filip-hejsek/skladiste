@@ -24,6 +24,8 @@ are in DECISIONS.md.
 - **Measure before choosing for performance.** Record the numbers with
   the decision, including for rejected alternatives.
 - **Internal protocols are free to change.** Workers are the same binary
-  as the supervisor, so wire formats need no stability. What deserves
+  as the supervisor, so wire formats need no stability. The exceptions
+  are the shared store's daemon protocol and store format, as a daemon
+  and its clients can be different builds (SHARED-STORE.md). What deserves
   care is the shape of APIs and who trusts whom, which are hard to
   change later.

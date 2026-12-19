@@ -150,6 +150,11 @@ real one and replace it. What the design needs to cover:
   is allowed. The fs-verity digest is a Merkle tree root, not a hash of
   the plain content, so it would be stored next to the BLAKE3 address.
 
+## Shared store
+
+One store shared by a machine's users, with a daemon as its only
+writer: planned in planning/SHARED-STORE.md (order of work at its end).
+
 ## Sandboxing
 
 Decisions already made are under Sandboxing in DECISIONS.md.

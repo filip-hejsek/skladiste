@@ -9,6 +9,12 @@ are in TODO.md.
   leave a blob whose content doesn't match its name. A fix needs
   fsync (or syncfs once per import) before publishing blobs and
   manifests.
+- Secrets end up in the store: package code that generates keys (and
+  an image spec's `run`) puts them in a synthetic package, and an image
+  spec's `files` can hold any local file. A shared store would make them
+  readable by every user who knows their hash (SHARED-STORE.md). Fixing
+  it needs package code that doesn't generate secrets at build time,
+  i.e. not running upstream scripts unmodified.
 - A manifest being saved is left in `tmp/` if the process is killed
   before it's renamed into place; nothing cleans it up. The same goes for
   the snapshot `skl run` takes (`tmp/snapshot-*`).
