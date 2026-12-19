@@ -104,9 +104,6 @@ The daemon keeps flat sets of roots; labels are only in the client.
   so a user doesn't download what another already has. Index entries
   are weak: the GC drops those whose blob isn't otherwise reachable, so
   a client that keeps downloads roots them.
-- Blobs must be fsynced before they are linked into place (BUGS.md,
-  Store) before a store is shared: a corrupt blob would reach every
-  user.
 
 ## Reading and installing
 
@@ -189,14 +186,13 @@ labels when they migrate their state. Open until needed.
 
 ## Order of work
 
-1. Fix fsyncing blobs and objects (BUGS.md).
-2. Split the store in process: content (blobs, objects, roots) and the
+1. Split the store in process: content (blobs, objects, roots) and the
    client's state (labels), each with its own format version; root sets
    and temporary roots replace the `flock`.
-3. The daemon, its protocol and the systemd units; the client's choice
+2. The daemon, its protocol and the systemd units; the client's choice
    between a local store and the daemon (open: how it is configured).
-4. The shared download index.
-5. Make the store format, the daemon's files and the protocol stable
+3. The shared download index.
+4. Make the store format, the daemon's files and the protocol stable
    (version 1 of each).
 
 ## Open

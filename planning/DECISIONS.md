@@ -111,8 +111,10 @@ are in BUGS.md.
   (`AT_SYMLINK_FOLLOW`), since `AT_EMPTY_PATH` needs
   `CAP_DAC_READ_SEARCH`; so writing to the store needs `/proc` (only the
   supervisor writes). Objects are written the same way. Index entries
-  are written to a named file in `tmp/` and renamed over any earlier
-  one, which linking can't do.
+  are written to an unnamed file that is then linked to a name in
+  `tmp/` and renamed over any earlier one, which linking can't do. Data
+  is synced before it gets its name, and the blobs of an import are
+  staged and linked together (Crashes).
 - A package's id is the address of its manifest, an object (see
   PACKAGES.md). Each repo has an index of the packages imported from it,
   `packages/<repo>/<archive-hash>` holding the package's id, so
@@ -148,12 +150,52 @@ are in BUGS.md.
   Records are removed before the sweep, so an interrupted GC leaves
   only garbage for the next one.
 - Under the exclusive lock everything in `tmp/` is a leftover of a
-  killed process: named files of replaced entries and `snapshot-*`
-  subvolumes of `skl run` are removed.
+  killed process: named files of replaced entries, blobs staged by a
+  batch (Crashes) and `snapshot-*` subvolumes of `skl run` are removed.
 - Sizes reported are the removed files' sizes; extents shared with
   images stay allocated.
 - `skl gc -n` on a store with the 42-package test build (8,965 blobs,
   46 objects): 20 ms.
+
+## Crashes
+
+- After a crash (power loss, a kernel panic), every name in the store
+  has its complete content, and what it refers to is there: a blob or
+  object matches its name, a manifest's blobs exist, an index entry's
+  package exists. What the last commands did may be missing, as if they
+  hadn't run, since names become durable with btrfs's next transaction
+  commit (by default within 30 s).
+- A file's data is made durable before it gets its name. One at a time
+  (objects, index entries and the other files that hold an id, repo
+  configs, downloads, the store manifest): `fdatasync` on the unnamed
+  file, then the link. The blobs that a worker streams (`receive_blobs`:
+  imports and diffs) as one batch (`store::Batch`): each is written to a
+  named file in `tmp/`, one `syncfs` follows the worker's `DONE`, then
+  they are linked into `blobs/`, keeping a blob that is there already.
+  Until then they aren't in the store: concurrent imports of the same
+  content each stage a copy, and the first to commit adds it. A killed
+  process leaves its staged blobs in `tmp/`, for the GC.
+- Names are never synced: they become durable with btrfs's
+  transactions, which commit changes to names in the order they were
+  made, so a name is durable only once every name made before it is (a
+  manifest after its blobs, an index entry after its manifest, the GC's
+  removal of a root before the sweep). Syncing a file that has a name
+  would log the name in btrfs's log tree and could make it durable ahead
+  of earlier names, so only unnamed files are synced. This relies on
+  btrfs, which the store requires anyway.
+- `fdatasync` of an unnamed file on btrfs still commits the file's log
+  and flushes the disk's cache (measured: 200 calls, 200 flushes, about
+  0.8 ms each on an NVMe drive). Importing the 85 packages of the test
+  snapshot into an empty store (`scripts/import-bench.sh`, 8 CPUs, NVMe)
+  takes 1.6-2.7 s (mean 2.1 s), where leaving all writeback to the
+  kernel took 1.3 s, and 1.3-1.9 s with a `sync` at the end
+  (`--sync`). Rejected: an `fdatasync` per blob (4.6 s; 4.1 s with 32 or
+  85 jobs at once, although btrfs shares a log commit between
+  concurrent fsyncs); sharing one `syncfs` between the import jobs that
+  commit at the same time (within the noise: 2.26-2.31 s against
+  2.34-2.38 s). Not tried: keeping staged blobs unnamed, which saves a
+  link and an unlink per blob but holds an fd per blob (over the usual
+  limit of 1024 for large packages).
 
 ## Arch frontend
 

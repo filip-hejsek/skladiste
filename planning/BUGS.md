@@ -5,10 +5,6 @@ are in TODO.md.
 
 ## Store
 
-- Blobs aren't fsynced before being linked into place, so a crash can
-  leave a blob whose content doesn't match its name. A fix needs
-  fsync (or syncfs once per import) before publishing blobs and
-  manifests.
 - Secrets end up in the store: package code that generates keys (and
   an image spec's `run`) puts them in a synthetic package, and an image
   spec's `files` can hold any local file. A shared store would make them

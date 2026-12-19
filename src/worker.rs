@@ -581,7 +581,8 @@ pub(crate) fn receiver(ours: OwnedFd) -> Result<BufReader<File>> {
 }
 
 /// Supervisor side of a [`RemoteSink`]: add the blobs a worker streams
-/// to `store` until its `DONE`. Returns
+/// to `store` until its `DONE`, as one [`Batch`](crate::store::Batch).
+/// Returns
 /// the content of each blob in the order received, the payload of
 /// `DONE`, and statistics.
 pub(crate) fn receive_blobs(
@@ -589,6 +590,8 @@ pub(crate) fn receive_blobs(
     conn: &mut BufReader<File>,
 ) -> Result<(Vec<Content>, Vec<u8>, ImportStats)> {
     let mut stats = ImportStats::default();
+    // The blobs get their names when the worker is done (see Batch).
+    let mut batch = store.batch();
     // Content of each blob, in the order received.
     let mut blobs: Vec<Content> = Vec::new();
     loop {
@@ -603,23 +606,19 @@ pub(crate) fn receive_blobs(
                     remaining: 0,
                     error: None,
                 };
-                let added = store.add_blob(&mut reader);
+                let added = batch.add_blob(&mut reader);
                 if let Some(e) = reader.error {
                     return Err(e.into());
                 }
-                let added = added?;
+                let (hash, size) = added?;
                 stats.files += 1;
-                if added.new {
-                    stats.new_blobs += 1;
-                    stats.new_bytes += added.size;
-                }
-                blobs.push(Content {
-                    hash: added.hash,
-                    size: added.size,
-                });
+                blobs.push(Content { hash, size });
             }
             DONE => {
                 let json = read_payload(&mut *conn, len, MAX_DONE)?;
+                let committed = batch.commit()?;
+                stats.new_blobs = committed.blobs;
+                stats.new_bytes = committed.bytes;
                 return Ok((blobs, json, stats));
             }
             ERROR => return Err(read_error(conn, len)),

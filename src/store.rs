@@ -24,8 +24,9 @@
 //!   keys its packages are verified with (an object of the frontend's,
 //!   e.g. [`crate::arch::keyring`]); created when the first is set
 //! - `tmp/` — staging area for files being written: unnamed
-//!   (`O_TMPFILE`) until complete and checked, except files that are
-//!   replaced (index entries, the store manifest)
+//!   (`O_TMPFILE`) until complete and checked, except blobs of a
+//!   [`Batch`] and files that replace others (index entries, the store
+//!   manifest), which get a name here before they are moved into place
 //!
 //! `<repo>` is the repo's id `@FORMAT/NAME` (see [`repo::id`]), so it is
 //! two directory levels, e.g. `repos/@arch/core/`.
@@ -41,7 +42,15 @@
 //! exclusive for garbage collection ([`Store::open_exclusive`],
 //! [`Store::gc`]) and migrations, which then fail with [`InUse`] if
 //! another process uses the store.
+//!
+//! After a crash, every name in the store has its complete content, and
+//! what a name refers to is there too. A file's data is synced before it
+//! gets its name: one at a time, or for many blobs at once with a
+//! [`Batch`]. Names are never synced, so they become durable with btrfs's
+//! transactions, which keep the order in which they were made (see
+//! Crashes in DECISIONS.md).
 
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -280,6 +289,7 @@ fn write_manifest(dir: impl AsFd) -> Result<()> {
     let mut file = File::from(fd);
     file.write_all(&data)
         .with_context(|| format!("writing {MANIFEST}"))?;
+    sync_unnamed(&file).with_context(|| format!("writing {MANIFEST}"))?;
     match link_unnamed(&file, dir, MANIFEST) {
         Ok(()) => Ok(()),
         Err(Errno::EXIST) => read_manifest(dir).map(drop),
@@ -296,6 +306,15 @@ fn is_empty(dir: impl AsFd) -> Result<bool> {
         }
     }
     Ok(true)
+}
+
+/// Make the data of the unnamed file `file` durable, before it gets a
+/// name. On btrfs this commits the file's log and flushes the disk's
+/// cache (about 0.8 ms on an NVMe drive), so a [`Batch`] is cheaper for
+/// many files. Only unnamed files are synced: syncing a file with a name
+/// logs the name, which could make it durable before names made earlier.
+fn sync_unnamed(file: &File) -> io::Result<()> {
+    file.sync_data()
 }
 
 /// Give the unnamed file `fd` the name `dest` in `dir`; fails with
@@ -522,6 +541,7 @@ impl Store {
             Err(e) => return Err(e).with_context(|| format!("checking {dest}")),
         }
         rustix::fs::fchmod(file, Mode::from_raw_mode(0o444))?;
+        sync_unnamed(file).with_context(|| format!("writing {dest}"))?;
         let (subdir, _) = dest.rsplit_once('/').unwrap();
         mkdir_exist_ok(&self.dir, subdir).with_context(|| format!("creating {subdir}"))?;
         // Another thread or process may have added the same file since
@@ -530,6 +550,16 @@ impl Store {
             Ok(()) => Ok(true),
             Err(Errno::EXIST) => Ok(false),
             Err(e) => Err(e).with_context(|| format!("linking {dest}")),
+        }
+    }
+
+    /// Start a [`Batch`] of blobs, which get their names only when it is
+    /// committed.
+    pub fn batch(&self) -> Batch<'_> {
+        Batch {
+            store: self,
+            staged: Vec::new(),
+            hashes: HashSet::new(),
         }
     }
 
@@ -651,17 +681,16 @@ impl Store {
     /// there. Concurrent writes of the same file don't interfere; one of
     /// them wins.
     fn write_replace(&self, name: &str, data: &[u8]) -> Result<()> {
+        let mut file = File::from(self.unnamed_file(0o644)?);
+        file.write_all(data)
+            .and_then(|()| sync_unnamed(&file))
+            .with_context(|| format!("writing {name}"))?;
+        // Renaming needs a name, so the file gets one in `tmp/` first.
         let tmp = self.tmp_name();
-        let fd = self
-            .openat(&tmp, OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL, 0o644)
-            .with_context(|| format!("creating {tmp}"))?;
-        let result = File::from(fd)
-            .write_all(data)
-            .with_context(|| format!("writing {tmp}"))
-            .and_then(|()| {
-                rustix::fs::renameat(&self.dir, &tmp, &self.dir, name)
-                    .with_context(|| format!("moving {tmp} to {name}"))
-            });
+        self.link(&file, &tmp)
+            .with_context(|| format!("linking {tmp}"))?;
+        let result = rustix::fs::renameat(&self.dir, &tmp, &self.dir, name)
+            .with_context(|| format!("moving {tmp} to {name}"));
         if result.is_err() {
             let _ = rustix::fs::unlinkat(&self.dir, &tmp, AtFlags::empty());
         }
@@ -876,6 +905,7 @@ impl Store {
         let dest = format!("repos/{name}/syncs/{}", record.fetched);
         let mut file = File::from(self.unnamed_file(0o644)?);
         file.write_all(format!("{id}\n").as_bytes())
+            .and_then(|()| sync_unnamed(&file))
             .with_context(|| format!("writing {dest}"))?;
         self.link(&file, &dest)
             .with_context(|| format!("linking {dest}"))
@@ -950,6 +980,7 @@ impl TmpFile<'_> {
     pub fn save_download(self, repo: &str, name: &str) -> Result<File> {
         let dest = download_path(repo, name)?;
         let dir = &self.store.dir;
+        sync_unnamed(&self.file).with_context(|| format!("writing {dest}"))?;
         mkdir_repo(dir, "downloads", repo)?;
         // Linking doesn't replace, so remove the old file first. A
         // concurrent save of the same download can link in between; then
@@ -964,6 +995,102 @@ impl TmpFile<'_> {
                 Err(Errno::EXIST) => {}
                 Err(e) => return Err(e).with_context(|| format!("linking download to {dest}")),
             }
+        }
+    }
+}
+
+/// Blobs added together, whose data is synced once for all of them: each
+/// is written to a named file in `tmp/` and gets its name in `blobs/` only
+/// in [`Batch::commit`], after a `syncfs`. Staged blobs that aren't
+/// committed are removed when the batch is dropped (or by the GC, if the
+/// process is killed). Until then, the blobs aren't in the store: another
+/// batch adding the same content stages a copy of its own, and whichever
+/// commits first adds it.
+pub struct Batch<'a> {
+    store: &'a Store,
+    /// The name in `tmp/` and the hash and size of each staged blob.
+    staged: Vec<(String, Hash, u64)>,
+    /// The hashes of the staged blobs.
+    hashes: HashSet<Hash>,
+}
+
+/// What [`Batch::commit`] added.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Committed {
+    /// Blobs that weren't in the store.
+    pub blobs: u64,
+    /// Their total size.
+    pub bytes: u64,
+}
+
+impl Batch<'_> {
+    /// Stream `content` into the batch, returning its hash and size.
+    /// Content that is in the store or in the batch already is dropped.
+    pub fn add_blob(&mut self, content: &mut dyn Read) -> Result<(Hash, u64)> {
+        let store = self.store;
+        let mut file = File::from(store.unnamed_file(0o600)?);
+        let mut writer = HashingWriter {
+            inner: &mut file,
+            hasher: blake3::Hasher::new(),
+        };
+        let size = io::copy(content, &mut writer).context("writing blob")?;
+        let hash: Hash = writer.hasher.finalize().into();
+        if self.hashes.contains(&hash) {
+            return Ok((hash, size));
+        }
+        let dest = blob_name(&hash);
+        match rustix::fs::statat(&store.dir, &dest, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(_) => return Ok((hash, size)),
+            Err(Errno::NOENT) => {}
+            Err(e) => return Err(e).with_context(|| format!("checking {dest}")),
+        }
+        rustix::fs::fchmod(&file, Mode::from_raw_mode(0o444))?;
+        let tmp = store.tmp_name();
+        store
+            .link(&file, &tmp)
+            .with_context(|| format!("linking {tmp}"))?;
+        self.staged.push((tmp, hash, size));
+        self.hashes.insert(hash);
+        Ok((hash, size))
+    }
+
+    /// Sync the staged blobs' data to disk and give each its name in
+    /// `blobs/`, unless another process or batch added it meanwhile.
+    pub fn commit(mut self) -> Result<Committed> {
+        let mut committed = Committed::default();
+        if self.staged.is_empty() {
+            return Ok(committed);
+        }
+        let dir = &self.store.dir;
+        rustix::fs::syncfs(dir).context("syncing the store's filesystem")?;
+        // Taken off one at a time, so that on an error the rest are
+        // removed when the batch is dropped.
+        while let Some((tmp, hash, size)) = self.staged.pop() {
+            let dest = blob_name(&hash);
+            let (subdir, _) = dest.rsplit_once('/').unwrap();
+            let linked = mkdir_exist_ok(dir, subdir)
+                .with_context(|| format!("creating {subdir}"))
+                .and_then(
+                    |()| match rustix::fs::linkat(dir, &tmp, dir, &dest, AtFlags::empty()) {
+                        Ok(()) => Ok(true),
+                        Err(Errno::EXIST) => Ok(false),
+                        Err(e) => Err(e).with_context(|| format!("linking {dest}")),
+                    },
+                );
+            remove_file(dir, &tmp)?;
+            if linked? {
+                committed.blobs += 1;
+                committed.bytes += size;
+            }
+        }
+        Ok(committed)
+    }
+}
+
+impl Drop for Batch<'_> {
+    fn drop(&mut self) {
+        for (tmp, _, _) in &self.staged {
+            let _ = rustix::fs::unlinkat(&self.store.dir, tmp, AtFlags::empty());
         }
     }
 }
@@ -1162,6 +1289,46 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"hello");
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o444);
+        assert!(tmp_is_empty(dir.path()));
+    }
+
+    #[test]
+    fn batches_name_blobs_when_committed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::init_path(dir.path()).unwrap();
+        let has = |hash: &Hash| dir.path().join(blob_name(hash)).exists();
+        let tmp_entries = || std::fs::read_dir(dir.path().join("tmp")).unwrap().count();
+        let a = store.add_blob(&mut &b"a"[..]).unwrap().hash;
+
+        let mut first = store.batch();
+        assert_eq!(first.add_blob(&mut &b"a"[..]).unwrap(), (a, 1));
+        let (b, size) = first.add_blob(&mut &b"bb"[..]).unwrap();
+        assert_eq!(size, 2);
+        assert_eq!(first.add_blob(&mut &b"bb"[..]).unwrap(), (b, 2));
+        // Only "bb" is staged, once, and not in the store yet.
+        assert_eq!(tmp_entries(), 1);
+        assert!(!has(&b));
+
+        let mut second = store.batch();
+        second.add_blob(&mut &b"bb"[..]).unwrap();
+        let (c, _) = second.add_blob(&mut &b"ccc"[..]).unwrap();
+        let committed = first.commit().unwrap();
+        assert_eq!(committed, Committed { blobs: 1, bytes: 2 });
+        assert!(has(&b));
+        // The first batch added "bb", so only "ccc" is new.
+        let committed = second.commit().unwrap();
+        assert_eq!(committed, Committed { blobs: 1, bytes: 3 });
+        let path = dir.path().join(blob_name(&c));
+        assert_eq!(std::fs::read(&path).unwrap(), b"ccc");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o444);
+        assert!(tmp_is_empty(dir.path()));
+
+        // A batch that isn't committed leaves nothing.
+        let mut dropped = store.batch();
+        let (d, _) = dropped.add_blob(&mut &b"d"[..]).unwrap();
+        drop(dropped);
+        assert!(!has(&d));
         assert!(tmp_is_empty(dir.path()));
     }
 
