@@ -142,8 +142,8 @@ questions are at the end.
 - `skl arch import` and builds keep identifying archives by their hash,
   so importing the same file again is skipped: an Arch index
   `packages/@arch/<repo>/<archive-hash>` holds the id of the manifest
-  made from it (`Store::index_package`). It also lists `@local`. It is
-  a GC root and a cache: a hash migration may drop it.
+  made from it (`State::index_package`). It also lists `@local`. It is
+  a label (its ids are roots) and a cache: a hash migration may drop it.
 
 ## Building
 
@@ -238,15 +238,16 @@ questions are at the end.
 
 ## Roots
 
-- What the GC starts from: the Arch index, the synthetic cache, image
-  records (not kept yet), repo snapshots, and each format's keyring
-  (`keyrings/@FORMAT`, a record the frontend writes). Sync records are objects
-  referring to the database (a blob), each with a named ref
-  (`repos/<repo>/syncs/<time>`). Roots are small files holding an id,
-  outside `objects/`. Build specs aren't roots: a synthetic cache entry
-  is named by one and keeps it (and so its packages) alive.
-- The GC (`Store::gc`, `skl gc`) is under Garbage collection in
-  DECISIONS.md.
+- What the GC starts from: every client's root set, derived from its
+  labels (the Arch index, the synthetic cache, image records (not kept
+  yet), repo snapshots, and each format's keyring), and the temporary
+  roots of open sessions. Sync records are objects referring to the
+  database (a blob), each with a label (`repos/<repo>/syncs/<time>`).
+  Labels are small files holding an id, in the client's state. Build
+  specs are roots through the synthetic cache: an entry is named by one
+  and keeps it (and so its packages) alive.
+- The GC (`State::gc` and `Session::gc`, `skl gc`) is under Garbage
+  collection in DECISIONS.md.
 
 ## Open
 

@@ -29,6 +29,7 @@ use crate::diff::{self, Change};
 use crate::dir::open_dir;
 use crate::fds;
 use crate::sandbox;
+use crate::state::State;
 use crate::store::Store;
 use crate::worker::{self, ImportStats, Workers};
 
@@ -145,10 +146,10 @@ pub struct Captured {
 }
 
 /// [`run`] the program in `image`, which must be the root of a btrfs
-/// subvolume on the same filesystem as `store`, and find what it changed,
+/// subvolume on the same filesystem as `state`, and find what it changed,
 /// whether it succeeded or not. New file contents are added to `store`.
 ///
-/// Before the program starts, the image is snapshotted into the store's
+/// Before the program starts, the image is snapshotted into the state's
 /// `tmp/`, and the snapshot is compared with the image afterwards in a
 /// worker (see [`crate::diff`]); it's removed after that. Taking the
 /// snapshot waits until the coarse clock, which sets ctimes, has passed the
@@ -157,12 +158,13 @@ pub struct Captured {
 pub fn run_captured(
     workers: &Workers,
     store: &Store,
+    state: &State,
     image: BorrowedFd,
     program: &OsStr,
     args: &[OsString],
     options: &Options,
 ) -> Result<Captured> {
-    let snapshot = Snapshot::new(store, image)?;
+    let snapshot = Snapshot::new(state, image)?;
     wait_for_coarse_clock();
     let status = run(image, program, args, options)?;
     let (changes, stats) =
@@ -196,7 +198,11 @@ fn wait_for_coarse_clock() {
     }
 }
 
-/// A snapshot in the store's `tmp/`, removed when dropped.
+/// The start of the names of snapshots in the state's `tmp/`, which are
+/// followed by a [`State::unique_name`].
+pub(crate) const SNAPSHOT_PREFIX: &str = "snapshot-";
+
+/// A snapshot in the state's `tmp/`, removed when dropped.
 struct Snapshot {
     tmp: OwnedFd,
     name: String,
@@ -205,9 +211,9 @@ struct Snapshot {
 }
 
 impl Snapshot {
-    fn new(store: &Store, image: BorrowedFd) -> Result<Snapshot> {
-        let tmp = store.tmp_dir()?;
-        let name = format!("snapshot-{}", store.unique_name());
+    fn new(state: &State, image: BorrowedFd) -> Result<Snapshot> {
+        let tmp = state.tmp_dir()?;
+        let name = format!("{SNAPSHOT_PREFIX}{}", state.unique_name());
         btrfs::snapshot_at(image, tmp.as_fd(), OsStr::new(&name))
             .context("taking a snapshot of the image")?;
         let mut snapshot = Snapshot {
@@ -238,7 +244,7 @@ impl Snapshot {
         let name = std::mem::take(&mut self.name);
         btrfs::remove_subvolume_at(self.tmp.as_fd(), OsStr::new(&name))
             .map(Some)
-            .with_context(|| format!("removing snapshot tmp/{name} from the store"))
+            .with_context(|| format!("removing snapshot tmp/{name} from the state directory"))
     }
 }
 

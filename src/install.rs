@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::btrfs;
 use crate::manifest::{Entry, EntryKind, Hash, Package};
+use crate::object::Ref;
 use crate::store::Store;
 use crate::worker::{self, Workers};
 
@@ -38,8 +39,10 @@ pub struct Report {
 /// install the packages with ids `packages` into it, in that order. A
 /// path in two ordinary packages is an error, except directories, where
 /// the first wins; an overlay ([`Package::overlay`]) replaces and removes
-/// paths of the packages before it. The files are installed by a worker
-/// that can access only the store and the new subvolume.
+/// paths of the packages before it. The packages are pinned in `store`'s
+/// session first, so that a GC keeps them while they are installed. The
+/// files are installed by a worker that can access only the store and the
+/// new subvolume.
 pub fn build(
     workers: &Workers,
     store: &Store,
@@ -51,6 +54,8 @@ pub fn build(
         !name.is_empty() && name != "." && name != ".." && !name.as_bytes().contains(&b'/'),
         "bad subvolume name {name:?}"
     );
+    let refs: Vec<Ref> = packages.iter().map(|id| Ref::Object(*id)).collect();
+    store.pin(&refs)?;
     let packages = packages
         .iter()
         .map(|id| store.load_package(id))

@@ -34,6 +34,7 @@ use crate::install;
 use crate::manifest::{EntryKind, Hash, Package, Section};
 use crate::resolve;
 use crate::run::Options;
+use crate::state::State;
 use crate::store::Store;
 use crate::worker::Workers;
 
@@ -257,9 +258,11 @@ pub struct Built {
 /// otherwise made by running the code; the same goes for each step
 /// after it. A synthetic package is recorded for reuse only if all code
 /// succeeded.
+#[allow(clippy::too_many_arguments)]
 pub fn build(
     workers: &Workers,
     store: &Store,
+    state: &State,
     ids: &[Hash],
     then: &[&dyn Step],
     parent: BorrowedFd,
@@ -280,7 +283,7 @@ pub fn build(
         steps.push(&plan);
     }
     steps.extend_from_slice(then);
-    let mut built = image::build(workers, store, &ids, &steps, parent, name, rerun)?;
+    let mut built = image::build(workers, store, state, &ids, &steps, parent, name, rerun)?;
     let code = if plan.is_empty() {
         Code::None
     } else {
@@ -313,7 +316,13 @@ impl Step for Plan<'_> {
         None
     }
 
-    fn run(&self, workers: &Workers, store: &Store, image: BorrowedFd) -> Result<Ran> {
+    fn run(
+        &self,
+        workers: &Workers,
+        store: &Store,
+        state: &State,
+        image: BorrowedFd,
+    ) -> Result<Ran> {
         let driver = fds::holding("skl-driver", self.driver().as_bytes())?;
         let scripts = self
             .scripts
@@ -340,6 +349,7 @@ impl Step for Plan<'_> {
         image::capture(
             workers,
             store,
+            state,
             image,
             OsStr::new(SHELL),
             &[OsString::from(&driver_path)],

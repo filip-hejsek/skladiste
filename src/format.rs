@@ -1,15 +1,16 @@
-//! Versions of the store format, and migrations between them.
+//! Versions of formats that skl keeps on disk (the store's, and the
+//! client's state), and migrations between them.
 //!
 //! A stable version is a number, starting at 1; each one after the first
 //! has a migration from the one before. A development version is a
-//! random string (`src/store/dev-version`, made by
-//! `scripts/new-store-dev-version.sh`), used while the format changes
-//! between stable versions: development versions have no order, so a
-//! store of one is never migrated. A development build can migrate a
-//! store of the latest stable version to its development version, but
-//! only when asked to: afterwards only builds with that development
-//! version can open the store. When a development version becomes
-//! stable, it gets the next number, and its migration joins the others.
+//! random string (e.g. `src/store/dev-version`, made by
+//! `scripts/new-dev-version.sh`), used while the format changes between
+//! stable versions: development versions have no order, so a directory of
+//! one is never migrated. A development build can migrate a directory of
+//! the latest stable version to its development version, but only when
+//! asked to: afterwards only builds with that development version can
+//! open it. When a development version becomes stable, it gets the next
+//! number, and its migration joins the others.
 
 use std::fmt;
 use std::os::fd::BorrowedFd;
@@ -17,8 +18,8 @@ use std::os::fd::BorrowedFd;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
-/// A version of the store format, as the store manifest records it: a
-/// number for a stable version, a string for a development version.
+/// A version of a format, as a directory's manifest records it: a number
+/// for a stable version, a string for a development version.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum FormatVersion {
@@ -35,45 +36,35 @@ impl fmt::Display for FormatVersion {
     }
 }
 
-/// Changes a store, given its directory, from one version of the format
-/// to the next. The manifest is updated afterwards, so a migration that
-/// was interrupted is run again: it must work on a store it has already
-/// partly or fully changed.
-pub(super) type Migration = fn(BorrowedFd<'_>) -> Result<()>;
+/// Changes a directory (a store, a state directory) from one version of
+/// its format to the next. The manifest is updated afterwards, so a
+/// migration that was interrupted is run again: it must work on a
+/// directory it has already partly or fully changed.
+pub(crate) type Migration = fn(BorrowedFd<'_>) -> Result<()>;
 
-/// The store formats a build of skl knows.
-pub(super) struct Formats {
+/// The versions of a format that a build of skl knows.
+pub(crate) struct Formats {
+    /// What has the format, for messages: `the store`.
+    pub(crate) what: &'static str,
     /// The latest stable version, or 0 if there is none yet.
-    pub(super) latest_stable: u64,
+    pub(crate) latest_stable: u64,
     /// `migrations[i]` migrates version `i + 1` to `i + 2`.
-    pub(super) migrations: &'static [Migration],
+    pub(crate) migrations: &'static [Migration],
     /// The development version this build uses instead of
     /// `latest_stable`, if any.
-    pub(super) dev: Option<DevFormat>,
+    pub(crate) dev: Option<DevFormat>,
 }
 
-pub(super) struct DevFormat {
-    pub(super) version: &'static str,
+pub(crate) struct DevFormat {
+    pub(crate) version: &'static str,
     /// Migrates `latest_stable` to this version.
-    pub(super) migration: Option<Migration>,
+    pub(crate) migration: Option<Migration>,
 }
-
-/// The formats of this build.
-pub(super) const FORMATS: Formats = Formats {
-    latest_stable: 0,
-    migrations: &[],
-    dev: Some(DevFormat {
-        version: include_str!("dev-version").trim_ascii(),
-        migration: None,
-    }),
-};
-
-const _: () = FORMATS.check();
 
 impl Formats {
     /// Panics (at compile time for a constant) unless every stable version
     /// but the first has a migration and there is a version to use.
-    pub(super) const fn check(&self) {
+    pub(crate) const fn check(&self) {
         if self.latest_stable == 0 {
             assert!(
                 self.migrations.is_empty(),
@@ -95,7 +86,7 @@ impl Formats {
     }
 
     /// The version this build uses.
-    pub(super) fn current(&self) -> FormatVersion {
+    pub(crate) fn current(&self) -> FormatVersion {
         match &self.dev {
             Some(dev) => FormatVersion::Dev(dev.version.to_owned()),
             None => FormatVersion::Stable(self.latest_stable),
@@ -103,10 +94,11 @@ impl Formats {
     }
 
     /// Fails with [`WrongVersion`] unless `found` is the current version.
-    pub(super) fn ensure_current(&self, found: &FormatVersion) -> Result<(), WrongVersion> {
+    pub(crate) fn ensure_current(&self, found: &FormatVersion) -> Result<(), WrongVersion> {
         match self.plan(found, false) {
             Ok(steps) if steps.is_empty() => Ok(()),
             Ok(_) => Err(WrongVersion {
+                what: self.what,
                 found: found.clone(),
                 current: self.current(),
                 problem: VersionProblem::NeedsMigration { to_dev: false },
@@ -120,7 +112,7 @@ impl Formats {
     /// [`WrongVersion`] if there are none or `found` is the latest stable
     /// version and the migration is to a development version, unless
     /// `allow_dev`.
-    pub(super) fn plan(
+    pub(crate) fn plan(
         &self,
         found: &FormatVersion,
         allow_dev: bool,
@@ -130,6 +122,7 @@ impl Formats {
             return Ok(Vec::new());
         }
         let error = |problem| WrongVersion {
+            what: self.what,
             found: found.clone(),
             current: current.clone(),
             problem,
@@ -164,16 +157,19 @@ impl Formats {
 }
 
 /// One migration, and the version it leaves the store at.
-pub(super) struct Step {
-    pub(super) migration: Migration,
-    pub(super) to: FormatVersion,
+pub(crate) struct Step {
+    pub(crate) migration: Migration,
+    pub(crate) to: FormatVersion,
 }
 
-/// A store's format version isn't the one this skl uses: the error of
-/// [`Store::open`](super::Store::open) and others (found with
+/// A directory's format version isn't the one this skl uses: the error of
+/// [`Server::open`](crate::store::server::Server::open),
+/// [`State::open`](crate::state::State::open) and others (found with
 /// [`anyhow::Error::downcast_ref`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WrongVersion {
+    /// What has the format, e.g. `the store`.
+    pub what: &'static str,
     pub found: FormatVersion,
     pub current: FormatVersion,
     pub problem: VersionProblem,
@@ -181,10 +177,10 @@ pub struct WrongVersion {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VersionProblem {
-    /// [`Store::migrate`](super::Store::migrate) can migrate the store;
-    /// if `to_dev`, to a development version, which needs `allow_dev`.
+    /// It can be migrated; if `to_dev`, to a development version, which
+    /// needs `allow_dev`.
     NeedsMigration { to_dev: bool },
-    /// The store is of a newer stable version.
+    /// It is of a newer stable version.
     Newer,
     /// This development build can't migrate from the latest stable
     /// version.
@@ -196,8 +192,13 @@ pub enum VersionProblem {
 
 impl fmt::Display for WrongVersion {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let WrongVersion { found, current, .. } = self;
-        write!(f, "the store has format version {found}, ")?;
+        let WrongVersion {
+            what,
+            found,
+            current,
+            ..
+        } = self;
+        write!(f, "{what} has format version {found}, ")?;
         match (self.problem, found) {
             (VersionProblem::NeedsMigration { to_dev: false }, _) => {
                 write!(
@@ -208,7 +209,7 @@ impl fmt::Display for WrongVersion {
             (VersionProblem::NeedsMigration { to_dev: true }, _) => write!(
                 f,
                 "but this development build of skl uses version {current}; it can migrate \
-                 the store, after which only builds of that version can open it"
+                 it, after which only builds of that version can open it"
             ),
             (VersionProblem::Newer, _) => write!(f, "newer than version {current} of this skl"),
             (VersionProblem::NoDevMigration, _) => write!(
@@ -271,16 +272,6 @@ mod tests {
     }
 
     #[test]
-    fn this_dev_version_is_well_formed() {
-        let dev = FORMATS.dev.as_ref().unwrap().version;
-        let hex = dev.strip_prefix("dev-").unwrap();
-        assert!(
-            hex.len() == 12 && hex.bytes().all(|b| b.is_ascii_hexdigit()),
-            "{dev:?}"
-        );
-    }
-
-    #[test]
     fn manifest_versions() {
         let parse = |s| serde_json::from_str::<FormatVersion>(s).unwrap();
         assert_eq!(parse("3"), Stable(3));
@@ -292,6 +283,7 @@ mod tests {
     #[test]
     fn stable_migrations() {
         let formats = Formats {
+            what: "test",
             latest_stable: 3,
             migrations: &[m1, m2],
             dev: None,
@@ -316,6 +308,7 @@ mod tests {
     #[test]
     fn dev_migrations() {
         let formats = Formats {
+            what: "test",
             latest_stable: 2,
             migrations: &[m1],
             dev: dev(Some(mdev)),
@@ -343,6 +336,7 @@ mod tests {
         );
         // Before the first stable version, numbers are unknown.
         let formats = Formats {
+            what: "test",
             latest_stable: 0,
             migrations: &[],
             dev: dev(None),
@@ -358,6 +352,7 @@ mod tests {
     #[should_panic(expected = "needs a migration")]
     fn stable_versions_need_migrations() {
         Formats {
+            what: "test",
             latest_stable: 3,
             migrations: &[m1],
             dev: None,

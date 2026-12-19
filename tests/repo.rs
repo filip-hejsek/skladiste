@@ -161,16 +161,24 @@ fn sync_only_if_changed() {
     let current = Arc::new(Mutex::new(("\"v1\"".to_owned(), v1)));
     let base = serve_versions(current.clone());
     let tmp = tempfile::tempdir().unwrap();
-    let store = Store::init_path(tmp.path()).unwrap();
+    let (store, state) =
+        skladiste::state::init_local(tmp.path(), &tmp.path().join("state")).unwrap();
     let workers = workers();
-    repo::add(&store, "main", &[format!("{base}/$repo/$arch")], None).unwrap();
+    repo::add(&state, "main", &[format!("{base}/$repo/$arch")], None).unwrap();
     let id = "@arch/main".to_owned();
     let sync = || {
-        let mut synced = repo::sync(&workers, &store, vec![id.clone()], NonZeroUsize::MIN).unwrap();
+        let mut synced = repo::sync(
+            &workers,
+            &store,
+            &state,
+            vec![id.clone()],
+            NonZeroUsize::MIN,
+        )
+        .unwrap();
         assert_eq!(synced.len(), 1);
         let synced = synced.pop().unwrap();
         assert_eq!(
-            store.latest_sync(&id).unwrap().as_ref(),
+            state.latest_sync(&store, &id).unwrap().as_ref(),
             Some(&synced.record)
         );
         (synced.record, synced.packages)

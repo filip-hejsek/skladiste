@@ -12,6 +12,7 @@ use skladiste::arch::scripts::{self, Built, Code, SYNTHETIC_NAME, ScriptsSection
 use skladiste::arch::{self, SECTION};
 use skladiste::image::{self, FileSpec, Outcome, RunStep, Step};
 use skladiste::manifest::{EntryKind, Hash};
+use skladiste::state::State;
 use skladiste::store::Store;
 use skladiste::worker::Workers;
 use tar::{EntryType, Header};
@@ -164,13 +165,13 @@ const HOOK: &str = "[Trigger]\nOperation = Install\nType = Path\nTarget = etc/ap
     When = PostTransaction\nNeedsTargets\n";
 
 /// Build the image `name` in `dir` from `ids`.
-fn build(store: &Store, dir: &Path, name: &str, ids: &[Hash], rerun: bool) -> Code {
-    build_then(store, dir, name, ids, &[], rerun).code
+fn build(c: &(Store, State), dir: &Path, name: &str, ids: &[Hash], rerun: bool) -> Code {
+    build_then(c, dir, name, ids, &[], rerun).code
 }
 
 /// Build the image `name` in `dir` from `ids`, then run the steps `then`.
 fn build_then(
-    store: &Store,
+    (store, state): &(Store, State),
     dir: &Path,
     name: &str,
     ids: &[Hash],
@@ -181,6 +182,7 @@ fn build_then(
     scripts::build(
         &workers(),
         store,
+        state,
         ids,
         then,
         parent.as_fd(),
@@ -201,7 +203,8 @@ fn import(store: &Store, path: &Path) -> Hash {
 fn package_code_runs_once() {
     let Some(tmp) = btrfs_tempdir() else { return };
     let dir = tmp.path();
-    let store = Store::init_path(&dir.join("store")).unwrap();
+    let c = skladiste::state::init_local(&dir.join("store"), &dir.join("state")).unwrap();
+    let store = &c.0;
     let base = make_package(dir, "base", "", &shell_items());
     let install = b"post_install() {\n\techo \"$1\" > /etc/app-version\n\
         \tprintf 'escaped: \\033[31m\\n'\n}\n\
@@ -225,14 +228,14 @@ fn package_code_runs_once() {
             ),
         ],
     );
-    let (base, app) = (import(&store, &base), import(&store, &app));
+    let (base, app) = (import(store, &base), import(store, &app));
     // Given in the wrong order: base goes first, as app depends on it.
     let ids = [app, base];
     let Code::Ran {
         scripts,
         hooks,
         ran,
-    } = build(&store, dir, "img", &ids, false)
+    } = build(&c, dir, "img", &ids, false)
     else {
         panic!("no code ran");
     };
@@ -276,7 +279,7 @@ fn package_code_runs_once() {
     );
 
     // The same packages again: the synthetic package is installed.
-    let reused = build(&store, dir, "img2", &ids, false);
+    let reused = build(&c, dir, "img2", &ids, false);
     assert!(
         matches!(reused, Code::Reused(id) if id == ran.synthetic),
         "{reused:?}"
@@ -289,10 +292,10 @@ fn package_code_runs_once() {
         );
     }
     // Unless asked to run the code again.
-    let rerun = build(&store, dir, "img3", &ids, true);
+    let rerun = build(&c, dir, "img3", &ids, true);
     assert!(matches!(rerun, Code::Ran { .. }), "{rerun:?}");
     // Packages without code have none to run.
-    let none = build(&store, dir, "img4", &[base], false);
+    let none = build(&c, dir, "img4", &[base], false);
     assert!(matches!(none, Code::None), "{none:?}");
 }
 
@@ -300,7 +303,8 @@ fn package_code_runs_once() {
 fn image_spec_files_and_run() {
     let Some(tmp) = btrfs_tempdir() else { return };
     let dir = tmp.path();
-    let store = Store::init_path(&dir.join("store")).unwrap();
+    let c = skladiste::state::init_local(&dir.join("store"), &dir.join("state")).unwrap();
+    let store = &c.0;
     let base = make_package(dir, "base", "", &shell_items());
     let app = make_package(
         dir,
@@ -317,7 +321,7 @@ fn image_spec_files_and_run() {
             ),
         ],
     );
-    let (base, app) = (import(&store, &base), import(&store, &app));
+    let (base, app) = (import(store, &base), import(store, &app));
     let src = dir.join("src");
     fs::create_dir(&src).unwrap();
     fs::write(src.join("conf"), "native\n").unwrap();
@@ -329,7 +333,7 @@ fn image_spec_files_and_run() {
         group: 0,
     };
     let open = |path: &Path| Ok(File::open(src.join(path))?);
-    let files = image::files_package(&store, &[spec("/etc/app/conf")], &open).unwrap();
+    let files = image::files_package(store, &[spec("/etc/app/conf")], &open).unwrap();
     let paths: Vec<_> = files
         .entries
         .iter()
@@ -353,7 +357,7 @@ fn image_spec_files_and_run() {
         command: "while read -r l; do echo \"$l\"; done < /etc/hook-targets > /etc/seen; \
                   echo $RANDOM$RANDOM > /etc/ran",
     };
-    let built = build_then(&store, dir, "img", &ids, &[&run], false);
+    let built = build_then(&c, dir, "img", &ids, &[&run], false);
     assert!(matches!(built.code, Code::Ran { .. }), "{:?}", built.code);
     let [Outcome::Ran(ran)] = &built.then[..] else {
         panic!("run didn't run: {:?}", built.then);
@@ -373,7 +377,7 @@ fn image_spec_files_and_run() {
     let ran_at = fs::read(img.join("etc/ran")).unwrap();
 
     // The same again: both results are installed, so `run` doesn't run.
-    let again = build_then(&store, dir, "img2", &ids, &[&run], false);
+    let again = build_then(&c, dir, "img2", &ids, &[&run], false);
     assert!(matches!(again.code, Code::Reused(_)), "{:?}", again.code);
     assert!(
         matches!(again.then[..], [Outcome::Reused(id)] if id == ran.synthetic),
@@ -386,7 +390,7 @@ fn image_spec_files_and_run() {
     let other = RunStep {
         command: "echo other > /etc/ran",
     };
-    let built = build_then(&store, dir, "img3", &ids, &[&other], false);
+    let built = build_then(&c, dir, "img3", &ids, &[&other], false);
     assert!(matches!(built.code, Code::Reused(_)), "{:?}", built.code);
     assert!(
         matches!(built.then[..], [Outcome::Ran(_)]),
@@ -401,7 +405,7 @@ fn image_spec_files_and_run() {
     // A failed run isn't recorded: the next build runs it again.
     let fails = RunStep { command: "exit 3" };
     for name in ["img4", "img5"] {
-        let built = build_then(&store, dir, name, &ids, &[&fails], false);
+        let built = build_then(&c, dir, name, &ids, &[&fails], false);
         let [Outcome::Ran(ran)] = &built.then[..] else {
             panic!("run didn't run: {:?}", built.then);
         };

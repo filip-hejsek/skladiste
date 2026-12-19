@@ -46,7 +46,8 @@ pub const REF_KEY: &str = "#";
 const MAX_REFS: usize = 1 << 24;
 
 /// What an object refers to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Ref {
     Blob(Hash),
     Object(Hash),
@@ -60,7 +61,8 @@ impl Ref {
         }
     }
 
-    fn hash(self) -> Hash {
+    /// The hash of the blob or object.
+    pub fn hash(self) -> Hash {
         match self {
             Ref::Blob(h) | Ref::Object(h) => h,
         }

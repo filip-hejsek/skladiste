@@ -49,53 +49,80 @@ are in BUGS.md.
   SHA-256.
 - Rejected for now: the fs-verity digest as the content address. fs-verity
   is left for later, so there's no need to tie the store to it now.
-- Layout: `blobs/ab/cdef…` (read-only, mode 0444) for file contents,
-  `objects/ab/cdef…` (also read-only) for skl's own records (see
-  PACKAGES.md: a header of references and a canonical JSON body),
+- The store holds content only (planning/SHARED-STORE.md): `blobs/ab/cdef…`
+  for file contents and `objects/ab/cdef…` for skl's own records (see
+  PACKAGES.md: a header of references and a canonical JSON body), both
+  read-only (mode 0444) in directories of mode 0711, so a hash is enough
+  to open one but nobody else can list them; `roots/<uid>/<set>/` for the
+  root sets (Garbage collection), `sha256/` for the download index
+  (SHARED-STORE.md; nothing writes it yet), `tmp/` for files being
+  written (the last three 0700). What maps names to content is the
+  client's: a state directory (`src/state.rs`) with
   `packages/<repo>/<key>` for each repo's index of imported packages,
-  `downloads/<repo>/` for downloaded packages, `repos/<repo>/` for repos
-  (see Repos), `keyrings/@FORMAT` for a format's keyring (see Package
-  signatures), `tmp/` for blobs and manifests being written.
-- A store is set up explicitly (`skl init`, `Store::init`); other
-  commands only open an existing one and fail if it has no store
-  manifest or a directory of the layout is missing, so a mistyped
-  `--store` doesn't silently start an empty store. Setting up an
-  existing store again creates what's missing; setting up a store in a
-  non-empty directory that isn't one is refused. The CLI suggests
-  `skl init` only where it would succeed (`NotAStore::can_init`).
-- The store manifest `skl-store.json` (`{"version": 1}` or
-  `{"version": "dev-…"}`) tells a store apart from a directory that
-  happens to have the layout's directories, and records the store
-  format version (`src/store/format.rs`). Only the current version is
-  opened; older versions are never read directly.
+  `synthetic/<spec>` for package code's results, `downloads/<repo>/` for
+  downloaded packages, `repos/<repo>/` for repos (see Repos),
+  `keyrings/@FORMAT` for a format's keyring (see Package signatures) and
+  `tmp/`. A local store's state is `state/` in its directory unless
+  `--state` (`SKL_STATE`) says otherwise.
+- The store has one writer, `store::server::Server`, which is what a
+  daemon would run; for a local store it runs in the client's process.
+  Clients read blobs and objects directly (`store::Reader`, also used by
+  the install worker) and write through a session (`server::Session`,
+  behind `store::Store`), whose input the server checks as the
+  supervisor checks a worker's: it hashes blobs itself, encodes objects
+  canonically (`object::encode`), and writes an object only if
+  everything in its header is in the store, and a root only for content
+  that is. A missing reference would stop the GC.
+- A store and a state directory are set up explicitly (`skl init` sets up
+  both, `Server::init`, `State::init`); other commands only open existing
+  ones and fail if one has no manifest or a directory of the layout is
+  missing, so a mistyped `--store` doesn't silently start an empty store.
+  Setting up an existing one again creates what's missing; setting up in
+  a non-empty directory that isn't one is refused. The CLI suggests `skl
+  init` only where it would succeed (`NotAStore::can_init`).
+- The store manifest `skl-store.json` (`{"version": …, "id": …}`) tells a
+  store apart from a directory that happens to have the layout's
+  directories, and records the store format version and a random id;
+  the state manifest `skl-state.json` records the state format version,
+  the state's random id (its root set's name) and the store's id, which
+  is checked whenever both are opened (`state::OtherStore`), so a state
+  isn't used with a store its labels don't refer to. Both formats are
+  versioned the same way (`src/format.rs`), and only the current version
+  is opened; older versions are never read directly.
   - Stable versions are numbers from 1. Every one after the first has a
     migration from the one before; `Formats::check` enforces it at
     compile time (the current version is `latest_stable`).
-  - While the format changes between stable versions, builds use a
-    development version: a random string in `src/store/dev-version`
-    (made by `scripts/new-store-dev-version.sh`), so iterating doesn't
-    use up numbers. Development versions have no order and are never
-    migrated from; two branches that both change the format conflict on
-    the file. A release gives the development version the next number
-    and its migration joins the stable ones. Rejected: numbering every
-    format change, which needs migrations (or skipped numbers) for
-    formats only test stores ever had.
-  - A store of an older stable version is opened only after an explicit
-    `skl migrate`. A development build can migrate the latest stable
-    version to its development version with `skl migrate --dev`; the
-    store then opens only with builds of that version (snapshot it to
-    keep a copy). This development migration is kept apart from the
-    stable ones until the release.
+  - While a format changes between stable versions, builds use a
+    development version: a random string in `src/store/dev-version` or
+    `src/state/dev-version` (made by `scripts/new-dev-version.sh`), so
+    iterating doesn't use up numbers. Development versions have no order
+    and are never migrated from; two branches that both change a format
+    conflict on the file. A release gives the development version the
+    next number and its migration joins the stable ones. Rejected:
+    numbering every format change, which needs migrations (or skipped
+    numbers) for formats only test stores ever had.
+  - A store or state of an older stable version is opened only after an
+    explicit `skl migrate`. A development build can migrate the latest
+    stable version to its development version with `skl migrate --dev`;
+    it then opens only with builds of that version (snapshot it to keep a
+    copy). This development migration is kept apart from the stable ones
+    until the release.
   - Each migration is followed by writing the manifest with the version
     it reached, so an interrupted migration is run again: migrations
-    must be safe to repeat. Nothing else may use the store during a
-    migration; the store's lock enforces it (below).
-  - There is no stable version yet; the old `{"version": 0}` is rejected
-    like an unknown development version.
+    must be safe to repeat. Nothing else may use the store or state
+    during a migration; their locks enforce it (below).
+  - There is no stable version yet.
   - Init writes the manifest first (an unnamed file linked into place),
     so an interrupted init can be repeated. Init and open check whether
     the directory is empty before reading the manifest, so a concurrent
     init can't make a directory look non-empty without one.
+- Locks: a local store and a state directory each hold a `flock` on
+  their directory, shared normally, exclusive for the GC and migrations.
+  Exclusive takers fail with `InUse` instead of waiting (a long build
+  would block them indefinitely); shared takers wait, as a GC is short.
+  The lock is on the open directory, so workers handed its fd keep it.
+  Within the store's process, sessions don't need it (Garbage
+  collection), but a local store can't see other processes' sessions.
 
   Blobs are written to an unnamed `O_TMPFILE` in `tmp/` while hashing,
   then linked into place unless an identical blob already exists;
@@ -103,71 +130,99 @@ are in BUGS.md.
   blob (threads or processes) exactly one counts it as new. The
   existing blob must be the one kept, with the new copy dropped:
   replacing it would leave images reflinked to the old extents, so the
-  same content would be stored twice. The GC must not delete a blob
-  between an add finding it present and the caller recording a
-  reference to it, which the store's lock prevents (Garbage
-  collection). An unnamed file leaves nothing behind if skl is killed, and nobody can open it by
-  name while it's written. Linking goes through `/proc/self/fd/N`
-  (`AT_SYMLINK_FOLLOW`), since `AT_EMPTY_PATH` needs
-  `CAP_DAC_READ_SEARCH`; so writing to the store needs `/proc` (only the
-  supervisor writes). Objects are written the same way. Index entries
-  are written to an unnamed file that is then linked to a name in
-  `tmp/` and renamed over any earlier one, which linking can't do. Data
-  is synced before it gets its name, and the blobs of an import are
-  staged and linked together (Crashes).
+  same content would be stored twice. The session pins a blob before it
+  looks for it, so the GC can't delete a blob that an add found present
+  (Garbage collection). An unnamed file leaves nothing behind if skl is
+  killed, and nobody can open it by name while it's written. Linking goes
+  through `/proc/self/fd/N` (`AT_SYMLINK_FOLLOW`), since `AT_EMPTY_PATH`
+  needs `CAP_DAC_READ_SEARCH`; so writing to the store needs `/proc`
+  (only the supervisor writes). Objects are written the same way. Labels
+  are written to an unnamed file that is then linked to a name in the
+  state's `tmp/` and renamed over any earlier one, which linking can't
+  do. Data is synced before it gets its name, and the blobs of an import
+  are staged and linked together (Crashes).
+- A batch's blobs are referred to by their position (`BlobId`, as a
+  worker refers to what it streamed), which committing the batch
+  resolves to their hashes, so a server in another process needn't
+  answer each blob.
 - A package's id is the address of its manifest, an object (see
   PACKAGES.md). Each repo has an index of the packages imported from it,
-  `packages/<repo>/<archive-hash>` holding the package's id, so
-  re-importing the same file is skipped. Equal manifests are one object,
-  so a package in two repos costs two index entries. Packages imported
-  from paths or URLs belong to their format's pseudo-repo `@local`
-  (`@arch/@local`).
+  `packages/<repo>/<archive-hash>` in the state holding the package's
+  id, so re-importing the same file is skipped. Equal manifests are one
+  object, so a package in two repos costs two index entries. Packages
+  imported from paths or URLs belong to their format's pseudo-repo
+  `@local` (`@arch/@local`).
 - Manifests are canonical JSON (PACKAGES.md); hashes are in the
   object's header, xattr values are hex strings.
 
 ## Garbage collection
 
-- `skl gc` (`Store::gc`, `src/store/gc.rs`) removes every blob and
-  object not reachable from the roots (PACKAGES.md, Roots: package
-  indexes, the synthetic cache by both its name and its content, sync
-  records, keyrings), following only objects' headers.
-- Concurrency by a lock: an open store holds a `flock` on its directory,
-  shared normally, exclusive for the GC (`Store::open_exclusive`) and
-  migrations. Exclusive takers fail with `InUse` instead of waiting
-  (a long build would block them indefinitely); shared takers wait, as
-  a GC is short. The lock is on the open directory, so workers handed
-  its fd keep it. Rejected: sparing what was added or found during the
-  GC, without a lock: an add that finds a blob present leaves no trace
-  (it would have to touch the blob), and a build reflinking from a blob
-  needs it until it's done, which only a lock covers. The lock also
-  enforces that nothing uses the store during a migration.
+- The client's labels are the truth and its root set in the store is
+  derived from them (`State::roots`): a root is added before its label
+  is written (`State::write_label`), so a crash leaves only extra roots,
+  never a label without its root. Removing a label leaves its root:
+  removing it would need to know that no other label names the same id
+  (a package in two repos' indexes is one object), which takes reading
+  every label. `skl gc` (`State::gc`) does that: under the state's
+  exclusive lock (a process adding a root and then its label meanwhile
+  would lose its root), it drops old sync records if asked, removes
+  leftovers in its `tmp/`, and replaces its root set with the one its
+  labels give (`Session::replace_roots`, which also sets the set's time,
+  so it shows when its client was last there).
+- The store's GC (`Session::gc`, `src/store/gc.rs`) then removes every
+  blob and object not reachable from the roots: every root set's, and
+  every open session's temporary roots (what it added or was told is
+  present), following only objects' headers. Root sets are per uid and
+  named by the state's id, so a user's state directories don't replace
+  each other's roots.
+- The GC runs while sessions go on. It marks from the root sets and the
+  temporary roots at its start, while what sessions pin meanwhile is
+  logged; then, with pinning held off, it marks the log and sweeps. A
+  session pins content before looking for it (or linking it), so what it
+  relies on is either marked or was gone before it looked; a temporary
+  root that isn't in the store (yet) is kept by name. Only one GC runs at
+  a time. This replaces the store's `flock` as the GC's guard within the
+  store's process: its reason, that an add finding a blob present leaves
+  no trace, no longer holds when every add goes through a session. A
+  local store still needs the `flock` (Store) against other processes,
+  whose sessions it doesn't see. Rejected: sparing what was added during
+  the GC by checking each removal against new pins, which would need the
+  closure of an object pinned mid-sweep while its children may be gone;
+  holding pins off for the final mark and sweep is simpler and short.
 - A root or reachable object that is missing or unreadable stops the GC
   before it removes anything: what it refers to is unknown. Names in
   `blobs/` and `objects/` that aren't a lowercase hash are left alone;
   emptied fan-out directories are removed.
+- Garbage objects are removed before blobs, and each before the objects
+  it refers to (an order found from their headers), so an interrupted
+  GC never leaves an object whose references are gone: an object that
+  exists has everything it refers to, which pins and roots rely on (they
+  check only the object). Download index entries go before their blobs.
 - Old sync records go only when asked (`--keep-syncs N`, the latest N
   per repo), since a record is history that can't be fetched again.
-  Records are removed before the sweep, so an interrupted GC leaves
-  only garbage for the next one.
-- Under the exclusive lock everything in `tmp/` is a leftover of a
-  killed process: named files of replaced entries, blobs staged by a
-  batch (Crashes) and `snapshot-*` subvolumes of `skl run` are removed.
+  Records are removed before the root set is replaced, so an
+  interrupted GC leaves only garbage for the next one.
+- Named files in either `tmp/` whose name doesn't start with this
+  process's id are leftovers of killed processes (blobs staged by a
+  batch, replaced labels; Crashes), and so are the state's `snapshot-*`
+  subvolumes of `skl run`: the GC removes them.
 - Sizes reported are the removed files' sizes; extents shared with
   images stay allocated.
-- `skl gc -n` on a store with the 42-package test build (8,965 blobs,
-  46 objects): 20 ms.
+- `skl gc -n` on a store with the 42-package test build (8,968 blobs,
+  47 objects): 29 ms (20 ms before root sets, when it didn't check that
+  each reachable blob exists).
 
 ## Crashes
 
 - After a crash (power loss, a kernel panic), every name in the store
-  has its complete content, and what it refers to is there: a blob or
-  object matches its name, a manifest's blobs exist, an index entry's
-  package exists. What the last commands did may be missing, as if they
+  and the state has its complete content, and what it refers to is
+  there: a blob or object matches its name, a manifest's blobs exist, a
+  label's object and root exist. What the last commands did may be missing, as if they
   hadn't run, since names become durable with btrfs's next transaction
   commit (by default within 30 s).
 - A file's data is made durable before it gets its name. One at a time
-  (objects, index entries and the other files that hold an id, repo
-  configs, downloads, the store manifest): `fdatasync` on the unnamed
+  (objects, labels and the other files that hold an id, repo configs,
+  downloads, the manifests): `fdatasync` on the unnamed
   file, then the link. The blobs that a worker streams (`receive_blobs`:
   imports and diffs) as one batch (`store::Batch`): each is written to a
   named file in `tmp/`, one `syncfs` follows the worker's `DONE`, then
@@ -178,8 +233,11 @@ are in BUGS.md.
 - Names are never synced: they become durable with btrfs's
   transactions, which commit changes to names in the order they were
   made, so a name is durable only once every name made before it is (a
-  manifest after its blobs, an index entry after its manifest, the GC's
-  removal of a root before the sweep). Syncing a file that has a name
+  manifest after its blobs, a root after its object, a label after its
+  root, the GC's removal of a root before the sweep). Across the store
+  and the state, this holds only on one filesystem, which `skl run`
+  needs anyway; a state elsewhere can keep a label whose content a
+  crash lost. Syncing a file that has a name
   would log the name in btrfs's log tree and could make it durable ahead
   of earlier names, so only unnamed files are synced. This relies on
   btrfs, which the store requires anyway.
@@ -227,7 +285,7 @@ are in BUGS.md.
   Format names are lowercase ASCII letters and digits. Stores from
   before the namespaces need their repos moved under `@arch/` by hand
   (repos, packages and downloads directories).
-- Configuration is in the store, `repos/<repo>/config.json`, written by
+- Configuration is in the client's state, `repos/<repo>/config.json`, written by
   `skl arch repo add NAME [SERVER...] [--mirrorlist FILE] [--db DB]` and
   `skl arch repo set-servers`. For Arch: a list of servers (mirrors, in
   order of preference; 1 to 64, none twice), each a URL template in the
@@ -239,9 +297,8 @@ are in BUGS.md.
   followed. Mirrors of a repo share its snapshots: changing the list
   keeps them. Rejected: one server per repo with a repo per mirror (a
   build would treat them as different repos), keeping the path of a
-  mirror list in the config (the store would read files it doesn't
-  own). The store doesn't interpret the config; frontend-specific
-  configuration may move out of the store later.
+  mirror list in the config (skl would read files it doesn't own). The
+  state doesn't interpret the config.
 - `skl arch sync` downloads each repo's database with the download stage
   (see Downloads; at most 64 MiB, held in memory) and keeps every
   version: the database
@@ -314,7 +371,7 @@ are in BUGS.md.
   protect nothing. A package named twice is taken once.
 - `build` uses the network only when asked: `--sync` syncs the `--repo`
   repos first (as `skl arch sync` with those repos), `--fetch` downloads
-  packages that aren't in the store's downloads; without it, a missing
+  packages that aren't among the state's downloads; without it, a missing
   package is an error.
 - Package files and URLs are imported in a step of their own (`skl arch
   import FILE|URL...`) into the pseudo-repo `@local`, which a build uses
@@ -608,7 +665,7 @@ are in BUGS.md.
 - The download stage runs next to the import jobs
   (`download::fetch_and_run`) instead of within them. The thread of an origin checks
   each finished file (size and SHA-256 from the database, then the
-  signature), keeps it in the store's downloads and hands the open file
+  signature), keeps it in the state's downloads and hands the open file
   to the jobs, which take finished downloads before archives that were
   there already. At most 64 files wait for a job (each is an open fd);
   then the thread blocks and its worker stalls, which is the wanted
@@ -662,7 +719,7 @@ are in BUGS.md.
   bubblewrap for one input sent once).
 - The worker sends the response's `Last-Modified` and `ETag` headers
   with the start of each file.
-- Downloads are kept in the store's `downloads/<repo>/` by file name
+- Downloads are kept in the state's `downloads/<repo>/` by file name
   (the URL's last path segment; Arch file names include the version; the
   same name can have different content in different repos), written to
   an unnamed file in `tmp/` and linked into place only after the
@@ -682,11 +739,11 @@ are in BUGS.md.
   kept download (the keyring may have changed since); `@local` packages
   are checked only when imported.
   There's no option to skip it.
-- The keyring is kept in the store (`arch::keyring`): a record, an
+- The keyring is kept in the client's state (`arch::keyring`): a record, an
   object referring to the three files of `/usr/share/pacman/keyrings/`
   as blobs and, if they came from a package, to the `archlinux-keyring`
   package with its version, and the time it was set. `keyrings/@arch`
-  holds the record's id (`Store::keyring`; a GC root). Only the current
+  holds the record's id (`State::keyring`; a label). Only the current
   keyring is kept; a replaced record is garbage (the package stays in
   its repo's index). Rejected: a path prefix on every command
   (`--keyring`, as before), which trusts whatever each run is given and
@@ -711,10 +768,6 @@ are in BUGS.md.
   version replaces it. From `@local` the package is taken as imported,
   verified then. Builds don't update the keyring (TODO.md); when a
   signature is by a key not in the keyring, the CLI suggests `update`.
-- `keyrings/` is created when the first keyring is set, so stores from
-  before open unchanged, without a new development version. Accepted:
-  a GC by an older skl doesn't know the root and removes the record
-  (and the blobs of a keyring from files).
 - OpenPGP library: Sequoia (`sequoia-openpgp`) with its pure-Rust
   crypto backend (`crypto-rust`, which needs `allow-experimental-crypto`
   and `allow-variable-time-crypto`; timing doesn't matter, only public
@@ -858,7 +911,7 @@ build on it. The steps of `image::build` (Images) aren't part of it.
 
 - `run::run_captured` (used by `skl run`) finds what a program changed in
   an image: it takes a writable btrfs snapshot of the image in the
-  store's `tmp/` (12 ms), runs the program, compares the image with the
+  state's `tmp/` (12 ms), runs the program, compares the image with the
   snapshot in a worker, and removes the snapshot. A snapshot keeps inode
   numbers and ctimes, and a sandboxed program can't set a ctime, so an
   entry is unchanged if inode number, type and ctime (with ns) equal the
@@ -908,13 +961,13 @@ build on it. The steps of `image::build` (Images) aren't part of it.
   (parsing untrusted archives, writing the store, writing an image,
   running package code, network) goes in separate processes. See the
   Sandboxing section of TODO.md for what isn't done yet.
-- Library code works on file descriptors, not paths: `Store` holds a
-  directory fd, frontends read from a `Read` and write file contents to
-  an `BlobSink`, and the installer uses only the store fd and the
-  image root fd. Only the CLI opens paths. Exceptions:
-  `Store::init_path` and `Store::open_path`, conveniences for the CLI
-  and tests that open the directory and call `Store::init` or
-  `Store::open`, and the programs `Workers` executes (see Sandboxing in
+- Library code works on file descriptors, not paths: `Store` and `State`
+  hold directory fds, frontends read from a `Read` and write file
+  contents to an `BlobSink`, and the installer uses only the store fd
+  and the image root fd. Only the CLI opens paths. Exceptions: the
+  `*_path` functions of `Server`, `Store` and `State`, conveniences for
+  the CLI and tests that open the directory and call the function that
+  takes an fd, and the programs `Workers` executes (see Sandboxing in
   TODO.md).
 - Workers (`src/worker.rs`) are started by re-executing the `skl` binary
   (`/proc/self/exe`; tests pass `CARGO_BIN_EXE_skl`) with the hidden

@@ -34,6 +34,7 @@ use crate::install;
 use crate::manifest::{Content, Entry, EntryKind, Hash, Package, Section, normalize_path};
 use crate::run::{self, Options};
 use crate::spec::BuildSpec;
+use crate::state::State;
 use crate::store::Store;
 use crate::worker::{ImportStats, Workers};
 
@@ -45,7 +46,13 @@ pub trait Step {
     fn code(&self) -> Option<&str>;
     /// Run the step in the image whose root is `image`, and save what it
     /// changed as a synthetic package (see [`capture`]).
-    fn run(&self, workers: &Workers, store: &Store, image: BorrowedFd) -> Result<Ran>;
+    fn run(
+        &self,
+        workers: &Workers,
+        store: &Store,
+        state: &State,
+        image: BorrowedFd,
+    ) -> Result<Ran>;
 }
 
 /// What running a step did.
@@ -84,12 +91,14 @@ pub struct Built {
 /// Build a new image named `name` in the directory `parent`: install the
 /// packages with ids `packages`, in that order, then run `steps` in order.
 /// The longest prefix of steps whose build specs have a recorded
-/// synthetic package is installed with the packages instead of running,
-/// unless `rerun`. A step that runs is recorded for reuse if it succeeded;
-/// the steps after a failed one still run.
+/// synthetic package in `state` is installed with the packages instead of
+/// running, unless `rerun`. A step that runs is recorded for reuse if it
+/// succeeded; the steps after a failed one still run.
+#[allow(clippy::too_many_arguments)]
 pub fn build(
     workers: &Workers,
     store: &Store,
+    state: &State,
     packages: &[Hash],
     steps: &[&dyn Step],
     parent: BorrowedFd,
@@ -100,7 +109,7 @@ pub fn build(
     let mut outcomes = Vec::new();
     if !rerun {
         for step in steps {
-            let Some(synthetic) = store.synthetic(&add_spec(store, &ids, *step)?)? else {
+            let Some(synthetic) = state.synthetic(&add_spec(store, &ids, *step)?)? else {
                 break;
             };
             ids.push(synthetic);
@@ -112,9 +121,9 @@ pub fn build(
         let image = open_dir(parent, name).context("opening the new image")?;
         for step in &steps[outcomes.len()..] {
             let spec = add_spec(store, &ids, *step)?;
-            let ran = step.run(workers, store, image.as_fd())?;
+            let ran = step.run(workers, store, state, image.as_fd())?;
             if ran.status.success() {
-                store.save_synthetic(&spec, &ran.synthetic)?;
+                state.save_synthetic(store, &spec, &ran.synthetic)?;
             }
             ids.push(ran.synthetic);
             outcomes.push(Outcome::Ran(Box::new(ran)));
@@ -138,16 +147,18 @@ fn add_spec(store: &Store, ids: &[Hash], step: &dyn Step) -> Result<Hash> {
 /// [`run::run_captured`] `program` with `args` in `image`, and save what
 /// it changed as a synthetic package: `synthetic` (its name, version and
 /// sections), with the changes as its entries and overlay.
+#[allow(clippy::too_many_arguments)]
 pub fn capture(
     workers: &Workers,
     store: &Store,
+    state: &State,
     image: BorrowedFd,
     program: &OsStr,
     args: &[OsString],
     options: &Options,
     synthetic: Synthetic,
 ) -> Result<Ran> {
-    let captured = run::run_captured(workers, store, image, program, args, options)?;
+    let captured = run::run_captured(workers, store, state, image, program, args, options)?;
     let mut counts = (0, 0, 0);
     for change in &captured.changes {
         match change {
@@ -316,7 +327,7 @@ fn file_entry(
         }
     };
     let added = store
-        .add_blob(&mut file)
+        .add_blob(&mut file, meta.len())
         .with_context(|| format!("adding {from} to the store"))?;
     Ok(Entry {
         path,
@@ -354,7 +365,13 @@ impl Step for RunStep<'_> {
         Some(self.command)
     }
 
-    fn run(&self, workers: &Workers, store: &Store, image: BorrowedFd) -> Result<Ran> {
+    fn run(
+        &self,
+        workers: &Workers,
+        store: &Store,
+        state: &State,
+        image: BorrowedFd,
+    ) -> Result<Ran> {
         let options = Options {
             files: &[],
             escape_output: true,
@@ -363,6 +380,7 @@ impl Step for RunStep<'_> {
         capture(
             workers,
             store,
+            state,
             image,
             OsStr::new("/bin/sh"),
             &args,

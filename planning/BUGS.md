@@ -11,16 +11,16 @@ are in TODO.md.
   readable by every user who knows their hash (SHARED-STORE.md). Fixing
   it needs package code that doesn't generate secrets at build time,
   i.e. not running upstream scripts unmodified.
-- A manifest being saved is left in `tmp/` if the process is killed
-  before it's renamed into place; nothing cleans it up. The same goes for
-  the snapshot `skl run` takes (`tmp/snapshot-*`).
+- A label being saved, and the snapshot `skl run` takes
+  (`tmp/snapshot-*`), are left in the state's `tmp/` if the process is
+  killed; only the next `skl gc` removes them.
 
 ## Arch frontend
 
 - The archive is read three times from the same file (signature
   check, hash, import). Someone who can write the file meanwhile can get
   unverified content imported. This affects package files given as
-  paths; downloads are written only by the supervisor (in the store).
+  paths; downloads are written only by the supervisor (in the state).
   Hashing while downloading would also save a read. A fix: verify, hash and import a private copy (a
   reflink clone or a sealed memfd), or hash and verify in one pass while
   copying.

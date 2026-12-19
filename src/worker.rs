@@ -582,8 +582,7 @@ pub(crate) fn receiver(ours: OwnedFd) -> Result<BufReader<File>> {
 
 /// Supervisor side of a [`RemoteSink`]: add the blobs a worker streams
 /// to `store` until its `DONE`, as one [`Batch`](crate::store::Batch).
-/// Returns
-/// the content of each blob in the order received, the payload of
+/// Returns the content of each blob in the order received, the payload of
 /// `DONE`, and statistics.
 pub(crate) fn receive_blobs(
     store: &Store,
@@ -592,31 +591,29 @@ pub(crate) fn receive_blobs(
     let mut stats = ImportStats::default();
     // The blobs get their names when the worker is done (see Batch).
     let mut batch = store.batch();
-    // Content of each blob, in the order received.
-    let mut blobs: Vec<Content> = Vec::new();
     loop {
         let (tag, len) = read_header(&mut *conn).context("reading from worker")?;
         match tag {
             BEGIN if len == 8 => {
                 let mut size = [0u8; 8];
                 conn.read_exact(&mut size).context("reading from worker")?;
+                let size = u64::from_le_bytes(size);
                 let mut reader = BlobReader {
                     conn: &mut *conn,
-                    left: u64::from_le_bytes(size),
+                    left: size,
                     remaining: 0,
                     error: None,
                 };
-                let added = batch.add_blob(&mut reader);
+                let added = batch.add_blob(size, &mut reader);
                 if let Some(e) = reader.error {
                     return Err(e.into());
                 }
-                let (hash, size) = added?;
+                added?;
                 stats.files += 1;
-                blobs.push(Content { hash, size });
             }
             DONE => {
                 let json = read_payload(&mut *conn, len, MAX_DONE)?;
-                let committed = batch.commit()?;
+                let (blobs, committed) = batch.commit()?;
                 stats.new_blobs = committed.blobs;
                 stats.new_bytes = committed.bytes;
                 return Ok((blobs, json, stats));

@@ -4,9 +4,9 @@
 //! A build spec is an object ([`crate::object`]) with the ids of the
 //! packages in the order they are installed, the version of the way skl
 //! runs the code ([`BuildSpec::runner`]) and, when the packages don't
-//! determine the code, the code itself ([`BuildSpec::code`]). The store
+//! determine the code, the code itself ([`BuildSpec::code`]). The client
 //! keeps the synthetic package that running the code made for a spec
-//! ([`Store::synthetic`](crate::store::Store::synthetic)), so building the
+//! ([`State::synthetic`](crate::state::State::synthetic)), so building the
 //! same list again gives the same image without running the code again.
 
 use anyhow::{Context, Result};

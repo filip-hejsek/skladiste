@@ -11,11 +11,10 @@ use rustix::fs::{Mode, OFlags};
 
 use skladiste::arch::{self, scripts};
 use skladiste::image::{self, Outcome, RunStep, Spec, Step};
-use skladiste::store::Store;
 use skladiste::worker::Workers;
 
 use super::arch::{Get, get_packages, open_output, report_built};
-use super::mib;
+use super::{Client, mib};
 
 #[derive(Args)]
 pub(crate) struct ImageArgs {
@@ -69,9 +68,10 @@ enum ImageCommand {
 pub(crate) fn run(
     args: ImageArgs,
     workers: &Workers,
-    store: &Store,
+    client: &Client,
     jobs: NonZeroUsize,
 ) -> Result<()> {
+    let Client { store, state } = client;
     match args.command {
         ImageCommand::Build {
             spec: spec_path,
@@ -104,7 +104,7 @@ pub(crate) fn run(
             } else {
                 let get = Get { sync, fetch };
                 let repos = &arch_table.repos;
-                get_packages(workers, store, repos, &arch_table.packages, get, jobs)?
+                get_packages(workers, client, repos, &arch_table.packages, get, jobs)?
             };
             if !spec.files.is_empty() {
                 let dir = spec_dir(&spec_path)?;
@@ -120,6 +120,7 @@ pub(crate) fn run(
             let built = scripts::build(
                 workers,
                 store,
+                state,
                 &packages,
                 &then,
                 parent.as_fd(),

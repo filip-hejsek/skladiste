@@ -214,7 +214,7 @@ fn overlays_change_earlier_packages() {
         ],
     );
     let base = import(&store, &base);
-    let added = store.add_blob(&mut &b"new"[..]).unwrap();
+    let added = store.add_bytes(b"new").unwrap();
     let entry = |path: &str, kind| Entry {
         path: path.into(),
         kind,

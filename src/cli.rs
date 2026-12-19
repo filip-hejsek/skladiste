@@ -17,7 +17,9 @@ use skladiste::diff::Change;
 use skladiste::download::Parallel;
 use skladiste::http::RootCerts;
 use skladiste::jobs::default_jobs;
-use skladiste::store::{InUse, NotAStore, Store, VersionProblem, WrongVersion, gc};
+use skladiste::state::{GcOptions, NotAState, State};
+use skladiste::store::server::Server;
+use skladiste::store::{InUse, NotAStore, Store, VersionProblem, WrongVersion};
 use skladiste::worker::Workers;
 
 pub(crate) mod arch;
@@ -26,9 +28,17 @@ pub(crate) mod image;
 #[derive(Parser)]
 #[command(name = "skl", about = "Content-addressed package manager on btrfs")]
 pub(crate) struct Cli {
-    /// Store directory (must be on the same btrfs filesystem as images).
+    /// Store directory of a local store, which this user owns (must be on
+    /// the same btrfs filesystem as images).
     #[arg(long, env = "SKL_STORE")]
     store: Option<PathBuf>,
+
+    /// State directory: the repos, package indexes, keyrings and downloads
+    /// of this client of the store [default: state/ in the store
+    /// directory]. Must be on the store's filesystem for `skl run` and
+    /// builds that run package code.
+    #[arg(long, env = "SKL_STATE", value_name = "DIR")]
+    state: Option<PathBuf>,
 
     /// PEM file of root certificates to check HTTPS servers against,
     /// instead of the Mozilla roots built into skl (e.g. a CA bundle such
@@ -78,16 +88,17 @@ pub(crate) struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Set up a store in the directory given with --store (or SKL_STORE),
-    /// creating the directory if needed. Other commands need a store set
-    /// up this way. In an existing store, it creates the parts of the
-    /// layout that are missing.
+    /// and the state directory, creating the directories if needed. Other
+    /// commands need them set up this way. In an existing store or state
+    /// directory, it creates the parts of the layout that are missing.
     Init,
-    /// Migrate the store to the format version this skl uses.
+    /// Migrate the store and the state directory to the format versions
+    /// this skl uses.
     ///
-    /// Fails if another skl process uses the store. A development build of skl
-    /// uses a development version of the format: migrating a store to it
-    /// needs --dev, and afterwards only builds of that version can open the
-    /// store. Snapshot the store first to keep a copy.
+    /// Fails if another skl process uses them. A development build of skl
+    /// uses development versions of the formats: migrating to them needs
+    /// --dev, and afterwards only builds of those versions can open them.
+    /// Snapshot them first to keep a copy.
     Migrate {
         /// Allow migrating to a development version.
         #[arg(long)]
@@ -95,12 +106,13 @@ enum Command {
     },
     /// Remove file contents and records that nothing refers to.
     ///
-    /// Keeps what the package indexes, the cache of package code's results
-    /// and the repos' sync records refer to; everything else in the store
-    /// is removed, including what `skl run` added (images aren't recorded
-    /// yet). Images are unaffected: they hold their own copies. Needs the
-    /// store to itself: fails if another skl process uses it, and other
-    /// commands wait until it's done.
+    /// Keeps what the package indexes, the cache of package code's results,
+    /// the repos' sync records and the keyrings of every state directory
+    /// of the store refer to; everything else in the store is removed,
+    /// including what `skl run` added (images aren't recorded yet). Images
+    /// are unaffected: they hold their own copies. Needs the store and the
+    /// state directory to itself: fails if another skl process uses them,
+    /// and other commands wait until it's done.
     Gc {
         /// Keep only the latest N syncs of each repo, removing older
         /// repo databases.
@@ -189,40 +201,41 @@ pub(crate) fn run(cli: Cli) -> Result<ExitCode> {
         .store
         .as_deref()
         .context("no store given (--store or SKL_STORE)")?;
-    let store = || open_store(store_path);
+    let state_path = match &cli.state {
+        Some(path) => path.clone(),
+        None => store_path.join("state"),
+    };
     let jobs = cli.jobs.unwrap_or_else(default_jobs);
+    let client = || Client::open(store_path, &state_path, false);
     match cli.command {
         Command::Init => {
-            Store::init_path(store_path).map_err(migrate_hint)?;
+            let server = Server::init_path(store_path).map_err(migrate_hint)?;
+            State::init_path(&state_path, server.id()).map_err(migrate_hint)?;
         }
         Command::Migrate { dev } => {
-            let migrated = Store::migrate_path(store_path, dev).map_err(migrate_hint)?;
-            if migrated.from == migrated.to {
-                println!("the store already has format version {}", migrated.to);
-            } else {
-                println!(
-                    "migrated the store from format version {} to {}",
-                    migrated.from, migrated.to
-                );
-            }
+            let store = Server::migrate_path(store_path, dev).map_err(migrate_hint)?;
+            report_migrated("the store", &store);
+            let state = State::migrate_path(&state_path, dev).map_err(migrate_hint)?;
+            report_migrated("the state directory", &state);
         }
         Command::Gc {
             keep_syncs,
             dry_run,
         } => {
-            let store = Store::open_exclusive_path(store_path).map_err(|e| {
+            let client = Client::open(store_path, &state_path, true).map_err(|e| {
                 match e.downcast_ref::<InUse>() {
                     Some(_) => anyhow!("{e:#}; try again when it's done"),
-                    None => store_error(store_path, e),
+                    None => e,
                 }
             })?;
-            let options = gc::Options {
+            let options = GcOptions {
                 keep_syncs,
                 dry_run,
             };
-            let report = store.gc(&options)?;
+            let report = client.state.gc(&client.store, &options)?;
             let verb = if dry_run { "would remove" } else { "removed" };
-            let (objects, blobs) = (report.objects, report.blobs);
+            let store = report.store;
+            let (objects, blobs) = (store.objects, store.blobs);
             println!(
                 "{verb} {} sync records, {} objects ({:.1} MiB), {} blobs ({:.1} MiB) and {} \
                  leftovers in tmp/; kept {} objects and {} blobs",
@@ -231,19 +244,19 @@ pub(crate) fn run(cli: Cli) -> Result<ExitCode> {
                 mib(objects.removed_bytes),
                 blobs.removed,
                 mib(blobs.removed_bytes),
-                report.tmp,
+                report.tmp + store.tmp,
                 objects.kept,
                 blobs.kept,
             );
         }
-        Command::Arch(args) => arch::run(args, &workers, &store()?, jobs)?,
-        Command::Image(args) => image::run(args, &workers, &store()?, jobs)?,
+        Command::Arch(args) => arch::run(args, &workers, &client()?, jobs)?,
+        Command::Image(args) => image::run(args, &workers, &client()?, jobs)?,
         Command::Repo {
             command: RepoCommand::List,
         } => {
-            let store = store()?;
-            for id in store.repos()? {
-                let synced = match store.latest_sync(&id)? {
+            let Client { store, state } = client()?;
+            for id in state.repos()? {
+                let synced = match state.latest_sync(&store, &id)? {
                     Some(record) => record.fetched,
                     None => "never synced".to_owned(),
                 };
@@ -254,14 +267,38 @@ pub(crate) fn run(cli: Cli) -> Result<ExitCode> {
             image,
             program,
             args,
-        } => return run_in_image(&workers, &store()?, &image, &program, &args),
+        } => return run_in_image(&workers, &client()?, &image, &program, &args),
     }
     Ok(ExitCode::SUCCESS)
 }
 
-/// The store at `path`, which `skl init` has set up.
-fn open_store(path: &Path) -> Result<Store> {
-    Store::open_path(path).map_err(|e| store_error(path, e))
+/// The store and this client's state.
+pub(crate) struct Client {
+    pub(crate) store: Store,
+    pub(crate) state: State,
+}
+
+impl Client {
+    /// Open the state at `state_path` and the local store at `store_path`
+    /// that it belongs to, both exclusively if `exclusive`.
+    fn open(store_path: &Path, state_path: &Path, exclusive: bool) -> Result<Client> {
+        let state = State::open_path(state_path, exclusive).map_err(state_error)?;
+        let store = Store::open_local(store_path, &state.owner(), exclusive)
+            .map_err(|e| store_error(store_path, e))?;
+        state.check_store(&store)?;
+        Ok(Client { store, state })
+    }
+}
+
+fn report_migrated(what: &str, migrated: &skladiste::store::Migrated) {
+    if migrated.from == migrated.to {
+        println!("{what} already has format version {}", migrated.to);
+    } else {
+        println!(
+            "migrated {what} from format version {} to {}",
+            migrated.from, migrated.to
+        );
+    }
 }
 
 /// The error `e` of opening the store at `path`, with hints.
@@ -271,6 +308,15 @@ fn store_error(path: &Path, e: anyhow::Error) -> anyhow::Error {
             anyhow!("{} is {not}; set one up with `skl init`", path.display())
         }
         Some(not) => anyhow!("{} is {not}", path.display()),
+        None => migrate_hint(e),
+    }
+}
+
+/// The error `e` of opening the state directory, with hints.
+fn state_error(e: anyhow::Error) -> anyhow::Error {
+    match e.downcast_ref::<NotAState>() {
+        Some(NotAState::NoManifest) => e,
+        Some(_) => anyhow!("{e:#}; set it up with `skl init`"),
         None => migrate_hint(e),
     }
 }
@@ -290,7 +336,7 @@ fn migrate_hint(e: anyhow::Error) -> anyhow::Error {
 /// `skl run`: run the program, then print what it changed.
 fn run_in_image(
     workers: &Workers,
-    store: &Store,
+    client: &Client,
     image: &Path,
     program: &OsString,
     args: &[OsString],
@@ -303,7 +349,8 @@ fn run_in_image(
     );
     let captured = skladiste::run::run_captured(
         workers,
-        store,
+        &client.store,
+        &client.state,
         dir.as_fd(),
         program,
         args,

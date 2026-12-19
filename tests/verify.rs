@@ -19,7 +19,8 @@ use skladiste::arch::packages::{self, Context, LocalFile, LocalPackage};
 use skladiste::arch::repo::LOCAL_REPO;
 use skladiste::arch::verify::{KeyringError, KeyringFiles, with_verifier};
 use skladiste::manifest::Hash;
-use skladiste::store::{Store, gc};
+use skladiste::state::{self, GcOptions, State};
+use skladiste::store::Store;
 use skladiste::worker::Workers;
 
 static POLICY: StandardPolicy = StandardPolicy::new();
@@ -257,15 +258,16 @@ fn keyring_package(dir: &Path, name: &str, version: &str, keyring: &Path, signer
 
 /// Import the package file `name` in `dir` into `@local`, verified with
 /// the store's keyring, returning the package's id.
-fn import_local(store: &Store, dir: &Path, name: &str) -> anyhow::Result<Hash> {
+fn import_local(store: &Store, state: &State, dir: &Path, name: &str) -> anyhow::Result<Hash> {
     let workers = workers();
     let path = dir.join(name);
     let sig = dir.join(format!("{name}.sig"));
-    let before = store.package_index(LOCAL_REPO)?;
-    keyring::with_verifier(&workers, store, 1, |verifier| {
+    let before = state.package_index(LOCAL_REPO)?;
+    keyring::with_verifier(&workers, store, state, 1, |verifier| {
         let ctx = Context {
             workers: &workers,
             store,
+            state,
             verifier,
             jobs: 1.try_into().unwrap(),
             report: &|_| {},
@@ -277,15 +279,20 @@ fn import_local(store: &Store, dir: &Path, name: &str) -> anyhow::Result<Hash> {
         };
         packages::import_local(&ctx, vec![LocalPackage::File(file)])
     })?;
-    let after = store.package_index(LOCAL_REPO)?;
+    let after = state.package_index(LOCAL_REPO)?;
     Ok(after.into_iter().find(|e| !before.contains(e)).unwrap().1)
 }
 
 /// Check `signature` of `data` with the store's keyring.
-fn store_verifies(store: &Store, signature: &[u8], data: &[u8]) -> anyhow::Result<()> {
+fn store_verifies(
+    store: &Store,
+    state: &State,
+    signature: &[u8],
+    data: &[u8],
+) -> anyhow::Result<()> {
     let mut file = tempfile::tempfile().unwrap();
     file.write_all(data).unwrap();
-    keyring::with_verifier(&workers(), store, 1, |v| v.verify(signature, &file))
+    keyring::with_verifier(&workers(), store, state, 1, |v| v.verify(signature, &file))
 }
 
 #[test]
@@ -297,31 +304,33 @@ fn keyring_in_store() {
     }
     let old = setup(&old_dir);
     let new = setup(&new_dir);
-    let store = Store::init_path(&store_dir).unwrap();
+    let (store, state) = state::init_local(&store_dir, &store_dir.join("state")).unwrap();
     let w = workers();
     let data = b"package";
 
-    let e = store_verifies(&store, b"", data).unwrap_err();
+    let e = store_verifies(&store, &state, b"", data).unwrap_err();
     assert!(e.is::<NoKeyring>(), "{e:#}");
 
     // Files the user gives; giving them again changes nothing.
-    match keyring::init(&w, &store, keyring(&old_dir)).unwrap() {
+    match keyring::init(&w, &store, &state, keyring(&old_dir)).unwrap() {
         Outcome::Set { old: None, new } => assert_eq!(new.package, None),
         other => panic!("{other:?}"),
     }
-    let first = keyring::current(&store).unwrap().unwrap();
-    let outcome = keyring::init(&w, &store, keyring(&old_dir)).unwrap();
+    let first = keyring::current(&store, &state).unwrap().unwrap();
+    let outcome = keyring::init(&w, &store, &state, keyring(&old_dir)).unwrap();
     assert_eq!(outcome, Outcome::Unchanged(first.1.clone()));
 
     // The GC keeps the keyring's record and blobs.
-    drop(store);
-    let exclusive = Store::open_exclusive_path(&store_dir).unwrap();
-    exclusive.gc(&gc::Options::default()).unwrap();
-    drop(exclusive);
-    let store = Store::open_path(&store_dir).unwrap();
-    assert_eq!(keyring::current(&store).unwrap().unwrap(), first);
-    store_verifies(&store, &sign(&old.packager, data), data).unwrap();
-    let e = store_verifies(&store, &sign(&new.packager, data), data).unwrap_err();
+    drop((store, state));
+    let state = State::open_path(&store_dir.join("state"), true).unwrap();
+    let store = Store::open_local(&store_dir, &state.owner(), true).unwrap();
+    state.gc(&store, &GcOptions::default()).unwrap();
+    drop((store, state));
+    let state = State::open_path(&store_dir.join("state"), false).unwrap();
+    let store = Store::open_local(&store_dir, &state.owner(), false).unwrap();
+    assert_eq!(keyring::current(&store, &state).unwrap().unwrap(), first);
+    store_verifies(&store, &state, &sign(&old.packager, data), data).unwrap();
+    let e = store_verifies(&store, &state, &sign(&new.packager, data), data).unwrap_err();
     assert!(format!("{e:#}").contains("not in the keyring"), "{e:#}");
 
     // An update from a package signed by a key of the store's keyring.
@@ -333,8 +342,8 @@ fn keyring_in_store() {
         &new_dir,
         &old.packager,
     );
-    let id = import_local(&store, pkgs, &file).unwrap();
-    match keyring::update(&w, &store, &id).unwrap() {
+    let id = import_local(&store, &state, pkgs, &file).unwrap();
+    match keyring::update(&w, &store, &state, &id).unwrap() {
         Outcome::Set { old: Some(o), new } => {
             assert_eq!(o, first.1);
             let from = new.package.unwrap();
@@ -342,12 +351,12 @@ fn keyring_in_store() {
         }
         other => panic!("{other:?}"),
     }
-    store_verifies(&store, &sign(&new.packager, data), data).unwrap();
-    let e = store_verifies(&store, &sign(&old.packager, data), data).unwrap_err();
+    store_verifies(&store, &state, &sign(&new.packager, data), data).unwrap();
+    let e = store_verifies(&store, &state, &sign(&old.packager, data), data).unwrap_err();
     assert!(format!("{e:#}").contains("not in the keyring"), "{e:#}");
     // The same version again changes nothing.
-    let current = keyring::current(&store).unwrap().unwrap().1;
-    let outcome = keyring::update(&w, &store, &id).unwrap();
+    let current = keyring::current(&store, &state).unwrap().unwrap().1;
+    let outcome = keyring::update(&w, &store, &state, &id).unwrap();
     assert_eq!(outcome, Outcome::Unchanged(current.clone()));
 
     // An older version is refused, though its signature is good.
@@ -358,19 +367,25 @@ fn keyring_in_store() {
         &old_dir,
         &new.packager,
     );
-    let older = import_local(&store, pkgs, &file).unwrap();
-    let e = keyring::update(&w, &store, &older).unwrap_err();
+    let older = import_local(&store, &state, pkgs, &file).unwrap();
+    let e = keyring::update(&w, &store, &state, &older).unwrap_err();
     assert!(format!("{e:#}").contains("older"), "{e:#}");
     // So is a package of another name.
     let file = keyring_package(pkgs, "other-keyring", "20270101-1", &old_dir, &new.packager);
-    let other = import_local(&store, pkgs, &file).unwrap();
-    let e = keyring::update(&w, &store, &other).unwrap_err();
+    let other = import_local(&store, &state, pkgs, &file).unwrap();
+    let e = keyring::update(&w, &store, &state, &other).unwrap_err();
     assert!(format!("{e:#}").contains("not archlinux-keyring"), "{e:#}");
-    assert_eq!(keyring::current(&store).unwrap().unwrap().1, current);
+    assert_eq!(
+        keyring::current(&store, &state).unwrap().unwrap().1,
+        current
+    );
 
     // Files that don't load as a keyring aren't set.
     std::fs::write(old_dir.join("keyring-trusted"), "nothex:4:\n").unwrap();
-    let e = keyring::init(&w, &store, keyring(&old_dir)).unwrap_err();
+    let e = keyring::init(&w, &store, &state, keyring(&old_dir)).unwrap_err();
     assert!(format!("{e:#}").contains("master key list"), "{e:#}");
-    assert_eq!(keyring::current(&store).unwrap().unwrap().1, current);
+    assert_eq!(
+        keyring::current(&store, &state).unwrap().unwrap().1,
+        current
+    );
 }

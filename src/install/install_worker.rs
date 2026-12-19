@@ -12,7 +12,7 @@ use rustix::io::Errno;
 use super::Report;
 use crate::manifest::{Content, Entry, EntryKind};
 use crate::sandbox::{self, Policy};
-use crate::store::Store;
+use crate::store::Reader;
 use crate::worker::{self, Args, Caps, Kind};
 
 /// The worker that installs files: fd 0 is the plan (JSON entries), fd 1 a
@@ -70,7 +70,7 @@ const SYSCALLS: &[i64] = &[
 fn main(mut args: Args) -> Result<Vec<u8>> {
     args.no_extra()?;
     let [store, root] = args.dirs()?;
-    let store = Store::from_dir(store);
+    let store = Reader::from_dir(store);
     let image = AccessFs::ReadDir
         | AccessFs::WriteFile
         | AccessFs::MakeDir
@@ -99,7 +99,7 @@ fn main(mut args: Args) -> Result<Vec<u8>> {
 /// Install `plan` (sorted by path) into the empty directory `root`. Uses only
 /// the store's and the image's directory fds, so it runs in a worker
 /// confined to them.
-fn populate(store: &Store, plan: Vec<&Entry>, root: OwnedFd) -> Result<Report> {
+fn populate(store: &Reader, plan: Vec<&Entry>, root: OwnedFd) -> Result<Report> {
     let mut inst = Installer {
         store,
         root,
@@ -142,7 +142,7 @@ fn populate(store: &Store, plan: Vec<&Entry>, root: OwnedFd) -> Result<Report> {
 }
 
 struct Installer<'a> {
-    store: &'a Store,
+    store: &'a Reader,
     root: OwnedFd,
     /// Cached parent directory fd; consecutive entries usually share it.
     parent: Option<(String, OwnedFd)>,

@@ -141,7 +141,7 @@ real one and replace it. What the design needs to cover:
   aren't roots until image records exist, so what `skl run` adds is
   removed.
 - Commands wait without a message while `skl gc` or `skl migrate`
-  holds the store's lock.
+  holds the lock of a local store or a state directory.
 - Detect modified files cheaply by comparing extents (FIEMAP) with the
   store blob; on a mismatch, rehash instead of reporting a
   modification, since defrag also breaks sharing.

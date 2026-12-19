@@ -21,10 +21,11 @@ use skladiste::arch::verify::{KeyringFiles, Verifier};
 use skladiste::http::Url;
 use skladiste::manifest::Hash;
 use skladiste::resolve::Target;
+use skladiste::state::State;
 use skladiste::store::Store;
 use skladiste::worker::Workers;
 
-use super::mib;
+use super::{Client, mib};
 
 #[derive(Args)]
 pub(crate) struct ArchArgs {
@@ -242,17 +243,18 @@ impl Servers {
 pub(crate) fn run(
     args: ArchArgs,
     workers: &Workers,
-    store: &Store,
+    client: &Client,
     jobs: NonZeroUsize,
 ) -> Result<()> {
+    let Client { store, state } = client;
     match args.command {
         ArchCommand::Import { packages } => {
             let packages = packages
                 .iter()
                 .map(|arg| local_package(arg))
                 .collect::<Result<Vec<_>>>()?;
-            with_verifier(workers, store, jobs, |verifier| {
-                let ctx = context(workers, store, verifier, jobs);
+            with_verifier(workers, store, state, jobs, |verifier| {
+                let ctx = context(workers, client, verifier, jobs);
                 packages::import_local(&ctx, packages)
             })?;
         }
@@ -269,10 +271,11 @@ pub(crate) fn run(
                 sync: sync_first,
                 fetch,
             };
-            let packages = get_packages(workers, store, &repos, &packages, get, jobs)?;
+            let packages = get_packages(workers, client, &repos, &packages, get, jobs)?;
             let built = scripts::build(
                 workers,
                 store,
+                state,
                 &packages,
                 &[],
                 parent.as_fd(),
@@ -285,7 +288,7 @@ pub(crate) fn run(
         ArchCommand::Local {
             command: LocalCommand::List,
         } => {
-            for entry in packages::list_local(store)? {
+            for entry in packages::list_local(store, state)? {
                 let Imported { id, package } = &entry.imported;
                 println!("{}\t{}\t{id}", package.name, package.version);
             }
@@ -297,7 +300,7 @@ pub(crate) fn run(
                 .iter()
                 .map(|arg| parse_selector(arg))
                 .collect::<Result<Vec<_>>>()?;
-            let removed = packages::remove_local(store, &selectors)?;
+            let removed = packages::remove_local(store, state, &selectors)?;
             for entry in &removed.entries {
                 let package = &entry.imported.package;
                 eprintln!("removed {} {}", package.name, package.version);
@@ -309,17 +312,17 @@ pub(crate) fn run(
         }
         ArchCommand::Repo {
             command: RepoCommand::Add { name, servers, db },
-        } => repo::add(store, &name, &servers.read()?, db.as_deref())?,
+        } => repo::add(state, &name, &servers.read()?, db.as_deref())?,
         ArchCommand::Repo {
             command: RepoCommand::SetServers { repo, servers },
-        } => repo::set_servers(store, &repo_id(&repo)?, &servers.read()?)?,
+        } => repo::set_servers(state, &repo_id(&repo)?, &servers.read()?)?,
         ArchCommand::Repo {
             command: RepoCommand::List,
         } => {
-            for id in repo::list(store)? {
-                let config: repo::Config = store.repo_config(&id)?;
+            for id in repo::list(state)? {
+                let config: repo::Config = state.repo_config(&id)?;
                 let name = skladiste::repo::split_id(&id)?.1;
-                let synced = match store.latest_sync(&id)? {
+                let synced = match state.latest_sync(store, &id)? {
                     Some(record) => record.fetched,
                     None => "never synced".to_owned(),
                 };
@@ -327,13 +330,13 @@ pub(crate) fn run(
                 println!("{name}\t{}\t{synced}\t{servers}", config.db);
             }
         }
-        ArchCommand::Keyring { command } => run_keyring(command, workers, store, jobs)?,
+        ArchCommand::Keyring { command } => run_keyring(command, workers, client, jobs)?,
         ArchCommand::Sync { repos } => {
             let repos = repos
                 .iter()
                 .map(|r| repo_id(r))
                 .collect::<Result<Vec<_>>>()?;
-            sync(workers, store, repos, jobs)?;
+            sync(workers, client, repos, jobs)?;
         }
     }
     Ok(())
@@ -343,9 +346,10 @@ pub(crate) fn run(
 fn run_keyring(
     command: KeyringCommand,
     workers: &Workers,
-    store: &Store,
+    client: &Client,
     jobs: NonZeroUsize,
 ) -> Result<()> {
+    let Client { store, state } = client;
     let outcome = match command {
         KeyringCommand::Init { prefix } => {
             let open = |suffix| {
@@ -357,7 +361,7 @@ fn run_keyring(
                 trusted: open("-trusted")?,
                 revoked: open("-revoked")?,
             };
-            keyring::init(workers, store, files)
+            keyring::init(workers, store, state, files)
                 .with_context(|| format!("setting the keyring {}", prefix.display()))?
         }
         KeyringCommand::Update { sync, fetch, repos } => {
@@ -365,19 +369,19 @@ fn run_keyring(
                 .iter()
                 .map(|r| repo_id(r))
                 .collect::<Result<Vec<_>>>()?;
-            let sources = load_sources(workers, store, &repos, sync, jobs)?;
+            let sources = load_sources(workers, client, &repos, sync, jobs)?;
             let chosen = packages::find(&sources, keyring::PACKAGE)?;
             let id = match &chosen {
                 Chosen::Local(pkg) => pkg.id,
-                Chosen::Repo(_) => with_verifier(workers, store, jobs, |verifier| {
-                    let ctx = context(workers, store, verifier, jobs);
+                Chosen::Repo(_) => with_verifier(workers, store, state, jobs, |verifier| {
+                    let ctx = context(workers, client, verifier, jobs);
                     packages::get_packages(&ctx, std::slice::from_ref(&chosen), fetch)
                 })?[0],
             };
-            keyring::update(workers, store, &id)?
+            keyring::update(workers, store, state, &id)?
         }
         KeyringCommand::Show => {
-            match keyring::current(store)? {
+            match keyring::current(store, state)? {
                 Some((id, record)) => {
                     println!("{id}\t{}\t{}", describe(&record), record.added);
                 }
@@ -415,16 +419,16 @@ fn describe(record: &Record) -> String {
 /// first if `sync_first`, and say which versions are used.
 fn load_sources(
     workers: &Workers,
-    store: &Store,
+    client: &Client,
     repos: &[String],
     sync_first: bool,
     jobs: NonZeroUsize,
 ) -> Result<Vec<Source>> {
     let synced: Vec<String> = repos.iter().filter(|r| *r != LOCAL).cloned().collect();
     if sync_first && !synced.is_empty() {
-        sync(workers, store, synced, jobs)?;
+        sync(workers, client, synced, jobs)?;
     }
-    let sources = packages::load_sources(workers, store, repos, jobs)?;
+    let sources = packages::load_sources(workers, &client.store, &client.state, repos, jobs)?;
     for source in &sources {
         match source {
             Source::Local(pkgs) => {
@@ -454,7 +458,7 @@ pub(crate) struct Get {
 /// (names or ids), with their dependencies, imported into the store.
 pub(crate) fn get_packages(
     workers: &Workers,
-    store: &Store,
+    client: &Client,
     repos: &[String],
     targets: &[String],
     get: Get,
@@ -468,7 +472,7 @@ pub(crate) fn get_packages(
         .iter()
         .map(|arg| parse_target(arg, &repos))
         .collect::<Result<Vec<_>>>()?;
-    let sources = load_sources(workers, store, &repos, get.sync, jobs)?;
+    let sources = load_sources(workers, client, &repos, get.sync, jobs)?;
     let chosen = packages::choose(&sources, &targets)?;
     eprintln!(
         "resolved {} packages ({} requested)",
@@ -477,8 +481,8 @@ pub(crate) fn get_packages(
     );
     match packages::all_local(&chosen) {
         Some(packages) => Ok(packages),
-        None => with_verifier(workers, store, jobs, |verifier| {
-            let ctx = context(workers, store, verifier, jobs);
+        None => with_verifier(workers, &client.store, &client.state, jobs, |verifier| {
+            let ctx = context(workers, client, verifier, jobs);
             packages::get_packages(&ctx, &chosen, get.fetch)
         }),
     }
@@ -564,8 +568,8 @@ fn open_parent(path: &Path) -> Result<(OwnedFd, &OsStr)> {
 }
 
 /// Sync the repos with ids `repos` (all if empty), see [`repo::sync`].
-fn sync(workers: &Workers, store: &Store, repos: Vec<String>, jobs: NonZeroUsize) -> Result<()> {
-    for synced in repo::sync(workers, store, repos, jobs)? {
+fn sync(workers: &Workers, client: &Client, repos: Vec<String>, jobs: NonZeroUsize) -> Result<()> {
+    for synced in repo::sync(workers, &client.store, &client.state, repos, jobs)? {
         match synced.packages {
             Some(packages) => eprintln!(
                 "synced {}: {packages} packages ({:.1} MiB)",
@@ -584,13 +588,14 @@ fn sync(workers: &Workers, store: &Store, repos: Vec<String>, jobs: NonZeroUsize
 /// The context for importing packages, which reports on stderr.
 fn context<'a, 'v>(
     workers: &'a Workers,
-    store: &'a Store,
+    client: &'a Client,
     verifier: &'a Verifier<'v>,
     jobs: NonZeroUsize,
 ) -> Context<'a, 'v> {
     Context {
         workers,
-        store,
+        store: &client.store,
+        state: &client.state,
         verifier,
         jobs,
         report: &report,
@@ -682,15 +687,16 @@ fn parse_selector(arg: &str) -> Result<packages::Selector> {
     })
 }
 
-/// Run `f` with a verifier that checks signatures with the store's
-/// keyring, in up to `jobs` workers at once.
+/// Run `f` with a verifier that checks signatures with the keyring, in up
+/// to `jobs` workers at once.
 fn with_verifier<T>(
     workers: &Workers,
     store: &Store,
+    state: &State,
     jobs: NonZeroUsize,
     f: impl FnOnce(&Verifier) -> Result<T>,
 ) -> Result<T> {
-    keyring::with_verifier(workers, store, jobs.get(), f).map_err(|e| {
+    keyring::with_verifier(workers, store, state, jobs.get(), f).map_err(|e| {
         if e.is::<NoKeyring>() {
             anyhow!(
                 "{e}; set one with `skl arch keyring init PREFIX` \

@@ -26,7 +26,8 @@ use crate::http::Url;
 use crate::jobs::par_map;
 use crate::manifest::{Hash, Package, hex_encode};
 use crate::resolve::{self, Candidate, Target};
-use crate::store::{Store, TmpFile, hash_reader};
+use crate::state::{State, TmpFile};
+use crate::store::{Store, hash_reader};
 use crate::worker::{ImportStats, Workers};
 
 /// What importing packages needs. `'v`: the verifier's (see
@@ -34,6 +35,7 @@ use crate::worker::{ImportStats, Workers};
 pub struct Context<'a, 'v> {
     pub workers: &'a Workers,
     pub store: &'a Store,
+    pub state: &'a State,
     pub verifier: &'a Verifier<'v>,
     /// Number of packages to import at once, and of servers to download
     /// from at once.
@@ -88,15 +90,15 @@ enum LocalArchive<'a> {
     Fetched(&'a Url, File),
 }
 
-/// The size of a download in the store, if it is there.
-fn kept_size(store: &Store, repo: &str, name: &str) -> Result<Option<u64>> {
-    let file = store.open_download(repo, name)?;
+/// The size of a kept download, if it is there.
+fn kept_size(state: &State, repo: &str, name: &str) -> Result<Option<u64>> {
+    let file = state.open_download(repo, name)?;
     Ok(file.map(|f| f.metadata().map_or(0, |m| m.len())))
 }
 
-/// Import `packages` into `@local`. URLs that the store has no download
+/// Import `packages` into `@local`. URLs that the state has no download
 /// for are downloaded meanwhile, the signature before the archive; the
-/// downloads are kept in the store's `downloads/@arch/@local/`, by file
+/// downloads are kept in the state's `downloads/@arch/@local/`, by file
 /// name. The largest archives that are there are imported first, as they
 /// take longest.
 pub fn import_local(ctx: &Context, packages: Vec<LocalPackage>) -> Result<()> {
@@ -114,8 +116,8 @@ pub fn import_local(ctx: &Context, packages: Vec<LocalPackage>) -> Result<()> {
         let name = url.file_name();
         // Only verified downloads are kept, the archive first, so an
         // archive whose signature is there was complete.
-        let sig = kept_size(ctx.store, LOCAL, &format!("{name}.sig"))?;
-        match (sig, kept_size(ctx.store, LOCAL, name)?) {
+        let sig = kept_size(ctx.state, LOCAL, &format!("{name}.sig"))?;
+        match (sig, kept_size(ctx.state, LOCAL, name)?) {
             (Some(_), Some(size)) => ready.push((size, LocalArchive::Kept(url))),
             _ => missing.push(url),
         }
@@ -140,7 +142,7 @@ pub fn import_local(ctx: &Context, packages: Vec<LocalPackage>) -> Result<()> {
                     max_size: u64::MAX,
                     restart_if_changed: true,
                     unless: None,
-                    sink: LocalSink::Archive(ArchiveSink::new(ctx.store)),
+                    sink: LocalSink::Archive(ArchiveSink::new(ctx.state)),
                 },
             ]
         })
@@ -216,22 +218,26 @@ pub enum Source {
 pub fn load_sources(
     workers: &Workers,
     store: &Store,
+    state: &State,
     repos: &[String],
     jobs: NonZeroUsize,
 ) -> Result<Vec<Source>> {
     par_map(repos, jobs, |repo| {
         if repo == LOCAL {
-            load_local(store).map(Source::Local)
+            load_local(store, state).map(Source::Local)
         } else {
-            Snapshot::load(workers, store, repo).map(|s| Source::Synced(Box::new(s)))
+            Snapshot::load(workers, store, state, repo).map(|s| Source::Synced(Box::new(s)))
         }
     })
 }
 
 /// All packages in `@local`'s index, sorted by name, newest version
 /// first, so that the resolver prefers the newest that fits.
-pub fn load_local(store: &Store) -> Result<Vec<Imported>> {
-    Ok(list_local(store)?.into_iter().map(|e| e.imported).collect())
+pub fn load_local(store: &Store, state: &State) -> Result<Vec<Imported>> {
+    Ok(list_local(store, state)?
+        .into_iter()
+        .map(|e| e.imported)
+        .collect())
 }
 
 /// An entry of `@local`'s index.
@@ -244,9 +250,9 @@ pub struct LocalEntry {
 
 /// The entries of `@local`'s index, sorted by name, newest version first
 /// (then by archive hash).
-pub fn list_local(store: &Store) -> Result<Vec<LocalEntry>> {
+pub fn list_local(store: &Store, state: &State) -> Result<Vec<LocalEntry>> {
     let mut entries = Vec::new();
-    for (archive, id) in store.package_index(LOCAL)? {
+    for (archive, id) in state.package_index(LOCAL)? {
         let package = store.load_package(&id)?;
         let imported = Imported { id, package };
         entries.push(LocalEntry { archive, imported });
@@ -299,8 +305,8 @@ pub struct Removed {
 /// the archives in `downloads/@arch/@local/`, so importing the URL again
 /// downloads it again. Their contents stay in the store until it is
 /// garbage collected (and longer if something else refers to them).
-pub fn remove_local(store: &Store, selectors: &[Selector]) -> Result<Removed> {
-    let entries = list_local(store)?;
+pub fn remove_local(store: &Store, state: &State, selectors: &[Selector]) -> Result<Removed> {
+    let entries = list_local(store, state)?;
     let unmatched: Vec<String> = selectors
         .iter()
         .filter(|s| !entries.iter().any(|e| s.matches(&e.imported.package)))
@@ -318,11 +324,11 @@ pub fn remove_local(store: &Store, selectors: &[Selector]) -> Result<Removed> {
     // Downloads first: once the index entries are gone, nothing finds
     // them, so an interrupted removal can be repeated.
     let mut downloads = Vec::new();
-    for name in store.downloads(LOCAL)? {
+    for name in state.downloads(LOCAL)? {
         if name.ends_with(".sig") {
             continue;
         }
-        let Some(file) = store.open_download(LOCAL, &name)? else {
+        let Some(file) = state.open_download(LOCAL, &name)? else {
             continue;
         };
         let hash = hash_reader(file).with_context(|| format!("reading {LOCAL}/{name}"))?;
@@ -332,15 +338,15 @@ pub fn remove_local(store: &Store, selectors: &[Selector]) -> Result<Removed> {
         // The signature first: a download counts as kept only with it
         // (see `import_local`).
         let sig = format!("{name}.sig");
-        if store.remove_download(LOCAL, &sig)? {
+        if state.remove_download(LOCAL, &sig)? {
             downloads.push(sig);
         }
-        if store.remove_download(LOCAL, &name)? {
+        if state.remove_download(LOCAL, &name)? {
             downloads.push(name);
         }
     }
     for entry in &entries {
-        store.unindex_package(LOCAL, &entry.archive)?;
+        state.unindex_package(LOCAL, &entry.archive)?;
     }
     Ok(Removed { entries, downloads })
 }
@@ -472,12 +478,12 @@ pub fn get_packages(ctx: &Context, chosen: &[Chosen], fetch: bool) -> Result<Vec
         packages.push(None);
         pkg.signature()?;
         let (repo, name) = (pkg.repo, &pkg.entry.filename);
-        match kept_size(ctx.store, repo, name)? {
+        match kept_size(ctx.state, repo, name)? {
             Some(size) => kept.push((size, i, pkg)),
             None => {
                 ensure!(
                     fetch,
-                    "{repo}/{name} is not in the store (use --fetch to download packages)"
+                    "{repo}/{name} wasn't downloaded (use --fetch to download packages)"
                 );
                 missing.push((i, pkg));
             }
@@ -495,7 +501,7 @@ pub fn get_packages(ctx: &Context, chosen: &[Chosen], fetch: bool) -> Result<Vec
             max_size: pkg.entry.csize,
             restart_if_changed: false,
             unless: None,
-            sink: ArchiveSink::new(ctx.store),
+            sink: ArchiveSink::new(ctx.state),
         })
         .collect();
     let imported = fetch_and_run(
@@ -532,11 +538,11 @@ fn get_repo_package(ctx: &Context, pkg: &RepoPackage, fetched: Option<File>) -> 
         Some(file) => file,
         None => {
             let file = ctx
-                .store
+                .state
                 .open_download(repo, name)?
-                .with_context(|| format!("{repo}/{name} is no longer in the store"))?;
+                .with_context(|| format!("{repo}/{name} is no longer downloaded"))?;
             ctx.verifier.verify(pkg.signature()?, &file).with_context(|| {
-                format!("verifying {name}, downloaded earlier (delete downloads/{repo}/{name} in the store to download it again)")
+                format!("verifying {name}, downloaded earlier (delete downloads/{repo}/{name} in the state directory to download it again)")
             })?;
             file
         }
@@ -573,7 +579,7 @@ fn import_archive(
     if let (Some(entry), Some(sha256)) = (entry, sha256) {
         check_sha256(sha256, entry).with_context(|| format!("checking {what}"))?;
     }
-    if let Some(id) = ctx.store.indexed_package(repo, &hash)? {
+    if let Some(id) = ctx.state.indexed_package(repo, &hash)? {
         let package = ctx.store.load_package(&id)?;
         return Ok((Imported { id, package }, false));
     }
@@ -587,7 +593,7 @@ fn import_archive(
         check_identity(&pkg, entry).with_context(importing)?;
     }
     let id = ctx.store.add_package(&pkg)?;
-    ctx.store.index_package(repo, &hash, &id)?;
+    ctx.state.index_package(ctx.store, repo, &hash, &id)?;
     (ctx.report)(Event::Imported {
         package: &pkg,
         stats: &stats,
@@ -634,20 +640,20 @@ impl<R: Read> Read for Tee<'_, R> {
     }
 }
 
-/// Writes a download to an unnamed file in the store, hashing it with
+/// Writes a download to an unnamed file in the state, hashing it with
 /// SHA-256. The file is created when the download begins, so downloads
 /// that wait for their turn keep no file open.
 struct ArchiveSink<'a> {
-    store: &'a Store,
+    state: &'a State,
     tmp: Option<TmpFile<'a>>,
     sha256: Sha256,
     size: u64,
 }
 
 impl<'a> ArchiveSink<'a> {
-    fn new(store: &'a Store) -> Self {
+    fn new(state: &'a State) -> Self {
         ArchiveSink {
-            store,
+            state,
             tmp: None,
             sha256: Sha256::new(),
             size: 0,
@@ -656,7 +662,7 @@ impl<'a> ArchiveSink<'a> {
 
     fn tmp(&mut self) -> Result<&mut TmpFile<'a>> {
         if self.tmp.is_none() {
-            self.tmp = Some(self.store.tmp_file()?);
+            self.tmp = Some(self.state.tmp_file()?);
         }
         Ok(self.tmp.as_mut().unwrap())
     }
@@ -671,7 +677,7 @@ impl Sink for ArchiveSink<'_> {
     }
 
     fn restart(&mut self) -> Result<()> {
-        *self = ArchiveSink::new(self.store);
+        *self = ArchiveSink::new(self.state);
         Ok(())
     }
 }
@@ -699,19 +705,19 @@ impl Sink for LocalSink<'_> {
     }
 }
 
-/// The archive from `url` that an earlier run kept in the store, verified
+/// The archive from `url` that an earlier run kept, verified
 /// again with the signature kept next to it.
 fn open_kept(ctx: &Context, url: &Url) -> Result<File> {
     let name = url.file_name();
     let sig_name = format!("{name}.sig");
     let open = |name: &str| {
-        let file = ctx.store.open_download(LOCAL, name)?;
-        file.with_context(|| format!("{LOCAL}/{name} is no longer in the store"))
+        let file = ctx.state.open_download(LOCAL, name)?;
+        file.with_context(|| format!("{LOCAL}/{name} is no longer downloaded"))
     };
     let (sig, file) = (open(&sig_name)?, open(name)?);
     let sig = read_signature(sig).with_context(|| format!("reading downloaded {sig_name}"))?;
     ctx.verifier.verify(&sig, &file).with_context(|| {
-        format!("verifying {name}, downloaded earlier (delete downloads/{LOCAL}/{name} in the store to download it again)")
+        format!("verifying {name}, downloaded earlier (delete downloads/{LOCAL}/{name} in the state directory to download it again)")
     })?;
     Ok(file)
 }
@@ -743,10 +749,9 @@ fn keep_download(
     ctx.verifier
         .verify(sig, archive.tmp()?.file())
         .with_context(|| format!("verifying {url}"))?;
-    let store = ctx.store;
     let file = archive.tmp.take().unwrap().save_download(repo, name)?;
     let sig_name = format!("{name}.sig");
-    let mut sig_tmp = store.tmp_file()?;
+    let mut sig_tmp = ctx.state.tmp_file()?;
     sig_tmp
         .file()
         .write_all(sig)
@@ -774,10 +779,11 @@ mod tests {
     #[test]
     fn local_packages_newest_first() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::init_path(dir.path()).unwrap();
+        let (store, state) =
+            crate::state::init_local(&dir.path().join("store"), &dir.path().join("state")).unwrap();
         let add = |name: &str, version: &str, depends: &[&str]| {
             let id = format!("{name} {version}");
-            let hash = store.add_blob(&mut id.as_bytes()).unwrap().hash;
+            let hash = store.add_bytes(id.as_bytes()).unwrap().hash;
             let section = ArchSection {
                 depends: depends.iter().map(|d| (*d).to_owned()).collect(),
                 ..ArchSection::default()
@@ -790,13 +796,13 @@ mod tests {
                 overlay: None,
             };
             let id = store.add_package(&pkg).unwrap();
-            store.index_package(LOCAL, &hash, &id).unwrap();
+            state.index_package(&store, LOCAL, &hash, &id).unwrap();
         };
         add("lib", "1.9-1", &[]);
         add("lib", "1.10-1", &[]);
         add("lib", "2.0-1", &[]);
         add("app", "1-1", &["lib<2"]);
-        let sources = [Source::Local(load_local(&store).unwrap())];
+        let sources = [Source::Local(load_local(&store, &state).unwrap())];
         let build = |names: &[&str]| -> Vec<String> {
             let targets: Vec<Target> = names
                 .iter()
@@ -822,7 +828,8 @@ mod tests {
     #[test]
     fn removing_local_packages() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::init_path(dir.path()).unwrap();
+        let (store, state) =
+            crate::state::init_local(&dir.path().join("store"), &dir.path().join("state")).unwrap();
         // A package imported from an archive with content `archive`, kept
         // as download `download` if given.
         let add = |name: &str, version: &str, archive: &str, download: Option<&str>| {
@@ -835,12 +842,12 @@ mod tests {
                 overlay: None,
             };
             let id = store.add_package(&pkg).unwrap();
-            store.index_package(LOCAL, &hash, &id).unwrap();
+            state.index_package(&store, LOCAL, &hash, &id).unwrap();
             if let Some(name) = download {
-                let mut tmp = store.tmp_file().unwrap();
+                let mut tmp = state.tmp_file().unwrap();
                 tmp.file().write_all(archive.as_bytes()).unwrap();
                 tmp.save_download(LOCAL, name).unwrap();
-                store
+                state
                     .tmp_file()
                     .unwrap()
                     .save_download(LOCAL, &format!("{name}.sig"))
@@ -852,7 +859,7 @@ mod tests {
         add("lib", "2-1", "lib 2 again", None);
         add("app", "1-1", "app 1", Some("app-1.pkg"));
         let listed = |store: &Store| -> Vec<String> {
-            list_local(store)
+            list_local(store, &state)
                 .unwrap()
                 .iter()
                 .map(|e| format!("{} {}", e.imported.package.name, e.imported.package.version))
@@ -865,26 +872,30 @@ mod tests {
         };
 
         // Nothing is removed if a selector matches nothing.
-        let e = remove_local(&store, &[select("lib", None), select("app", Some("2-1"))])
-            .unwrap_err()
-            .to_string();
+        let e = remove_local(
+            &store,
+            &state,
+            &[select("lib", None), select("app", Some("2-1"))],
+        )
+        .unwrap_err()
+        .to_string();
         assert!(e.contains("app=2-1"), "{e}");
         assert_eq!(listed(&store).len(), 4);
 
-        let removed = remove_local(&store, &[select("lib", Some("2-1"))]).unwrap();
+        let removed = remove_local(&store, &state, &[select("lib", Some("2-1"))]).unwrap();
         assert_eq!(removed.entries.len(), 2);
         assert_eq!(removed.downloads, ["lib-2.pkg.sig", "lib-2.pkg"]);
         assert_eq!(listed(&store), ["app 1-1", "lib 1-1"]);
         assert_eq!(
-            store.downloads(LOCAL).unwrap(),
+            state.downloads(LOCAL).unwrap(),
             ["app-1.pkg", "app-1.pkg.sig", "lib-1.pkg", "lib-1.pkg.sig"]
         );
 
-        let removed = remove_local(&store, &[select("lib", None)]).unwrap();
+        let removed = remove_local(&store, &state, &[select("lib", None)]).unwrap();
         assert_eq!(removed.downloads, ["lib-1.pkg.sig", "lib-1.pkg"]);
         assert_eq!(listed(&store), ["app 1-1"]);
         assert_eq!(
-            store.downloads(LOCAL).unwrap(),
+            state.downloads(LOCAL).unwrap(),
             ["app-1.pkg", "app-1.pkg.sig"]
         );
     }

@@ -27,6 +27,7 @@ use crate::http::Url;
 use crate::manifest::Package;
 use crate::repo::{self, SyncRecord};
 use crate::resolve::{Candidate, Dep, Op, Provide};
+use crate::state::State;
 use crate::store::Store;
 use crate::worker::{self, Workers};
 
@@ -145,23 +146,23 @@ pub fn parse_mirrorlist(text: &str) -> Result<Vec<String>> {
 
 /// Add the Arch repo `name` with `servers` (see [`Config::servers`]) and the
 /// database `db` (see [`Config::db`]; `name` if `None`).
-pub fn add(store: &Store, name: &str, servers: &[String], db: Option<&str>) -> Result<()> {
+pub fn add(state: &State, name: &str, servers: &[String], db: Option<&str>) -> Result<()> {
     repo::check_name(name)?;
     let config = Config::new(servers, db.unwrap_or(name))?;
-    store.add_repo(&repo_id(name)?, &config)
+    state.add_repo(&repo_id(name)?, &config)
 }
 
 /// Replace the servers of the Arch repo with id `repo`. Its snapshots stay:
 /// mirrors serve the same files.
-pub fn set_servers(store: &Store, repo: &str, servers: &[String]) -> Result<()> {
-    let config: Config = store.repo_config(repo)?;
+pub fn set_servers(state: &State, repo: &str, servers: &[String]) -> Result<()> {
+    let config: Config = state.repo_config(repo)?;
     let config = Config::new(servers, &config.db)?;
-    store.set_repo_config(repo, &config)
+    state.set_repo_config(repo, &config)
 }
 
 /// The ids of the configured Arch repos, sorted.
-pub fn list(store: &Store) -> Result<Vec<String>> {
-    let mut ids = store.repos()?;
+pub fn list(state: &State) -> Result<Vec<String>> {
+    let mut ids = state.repos()?;
     ids.retain(|id| repo::split_id(id).is_ok_and(|(f, _)| f == FORMAT));
     Ok(ids)
 }
@@ -185,11 +186,12 @@ pub struct Synced {
 pub fn sync(
     workers: &Workers,
     store: &Store,
+    state: &State,
     repos: Vec<String>,
     jobs: NonZeroUsize,
 ) -> Result<Vec<Synced>> {
     let repos = if repos.is_empty() {
-        list(store)?
+        list(state)?
     } else {
         repos
     };
@@ -199,8 +201,8 @@ pub fn sync(
     let mut latest = Vec::new();
     let mut requests = Vec::new();
     for name in &repos {
-        let config: Config = store.repo_config(name)?;
-        let record = store.latest_sync(name)?;
+        let config: Config = state.repo_config(name)?;
+        let record = state.latest_sync(store, name)?;
         requests.push(db_request(&config, record.as_ref())?);
         latest.push(record);
     }
@@ -230,7 +232,7 @@ pub fn sync(
         .map(|(i, new)| {
             let (record, packages) = match new {
                 Some((record, packages)) => {
-                    store.save_sync(&repos[i], &record)?;
+                    state.save_sync(store, &repos[i], &record)?;
                     (record, Some(packages))
                 }
                 None => {
@@ -260,9 +262,9 @@ pub struct Snapshot {
 
 impl Snapshot {
     /// Load the latest snapshot of `repo`, which must have been synced.
-    pub fn load(workers: &Workers, store: &Store, repo: &str) -> Result<Snapshot> {
-        let config: Config = store.repo_config(repo)?;
-        let record = store.latest_sync(repo)?.with_context(|| {
+    pub fn load(workers: &Workers, store: &Store, state: &State, repo: &str) -> Result<Snapshot> {
+        let config: Config = state.repo_config(repo)?;
+        let record = state.latest_sync(store, repo)?.with_context(|| {
             format!("repo {repo} was never synced (run `skl arch sync {repo}`)")
         })?;
         let entries = load_db(workers, store, &record)?;
@@ -420,9 +422,9 @@ pub fn db_request(config: &Config, latest: Option<&SyncRecord>) -> Result<Reques
 
 /// Add the database `data`, downloaded just now, to the store, and return a
 /// record of it to save once it has been checked.
-pub fn db_record(store: &Store, mut data: &[u8], downloaded: Downloaded) -> Result<SyncRecord> {
+pub fn db_record(store: &Store, data: &[u8], downloaded: Downloaded) -> Result<SyncRecord> {
     let fetched = repo::timestamp(SystemTime::now());
-    let added = store.add_blob(&mut data)?;
+    let added = store.add_bytes(data)?;
     Ok(SyncRecord {
         hash: added.hash,
         size: added.size,

@@ -12,7 +12,6 @@ use std::path::Path;
 use common::minimal_image;
 use skladiste::diff::Change;
 use skladiste::manifest::{EntryKind, XattrValue};
-use skladiste::store::Store;
 use skladiste::worker::Workers;
 
 const BTRFS_SUPER_MAGIC: i64 = 0x9123683e;
@@ -55,7 +54,8 @@ fn captures_changes() {
         make_changes();
     }
     let Some(dir) = btrfs_tempdir() else { return };
-    let store = Store::init_path(&dir.path().join("store")).unwrap();
+    let (store, state) =
+        skladiste::state::init_local(&dir.path().join("store"), &dir.path().join("state")).unwrap();
     let image = dir.path().join("image");
     common::create_subvolume(&image);
     minimal_image::populate(&image);
@@ -72,6 +72,7 @@ fn captures_changes() {
     let captured = skladiste::run::run_captured(
         &workers,
         &store,
+        &state,
         root.as_fd(),
         child,
         &args,

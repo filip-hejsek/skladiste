@@ -14,7 +14,7 @@ formats can be added as frontends.
 - Imports Arch `.pkg.tar.zst` packages into the store, after checking
   each package's signature (`.sig` next to it) against the Arch keyring:
   the signing key must be certified by at least 3 of the master keys
-- Keeps the keyring in the store, set once from files and updated from
+- Keeps the keyring, set once from files and updated from
   the `archlinux-keyring` package of a repo, which the keyring before
   verifies (`skl arch keyring`); older versions are refused
 - Builds a new image subvolume from a list of package names, looked up
@@ -74,7 +74,8 @@ uses the network only when asked: `--sync` downloads the repos'
 databases first (as `skl arch sync`), and `--fetch` downloads packages
 that aren't in the store yet.
 
-The keyring that signatures are checked with is kept in the store.
+The keyring that signatures are checked with is kept in the state
+directory.
 `skl arch keyring init PREFIX` trusts the files `PREFIX.gpg`,
 `PREFIX-trusted` and `PREFIX-revoked` as given (those of an Arch system,
 or of an `archlinux-keyring` package you have checked). After that,
@@ -108,6 +109,8 @@ directory they can write to, with all its contents.
 
 ## Store layout
 
+The store holds content, named by its hash:
+
 - `skl-store.json` — marks the directory as a store and records the
   version of its format: a number for a stable format, a random string
   for a development one (until the first stable format, all are
@@ -118,6 +121,13 @@ directory they can write to, with all its contents.
   named by their hash (read-only): a header listing the blobs and
   objects they refer to, and a JSON body. A package's id is the hash of
   its manifest.
+- `roots/<uid>/<set>/` — what each state directory's labels name, which
+  garbage collection keeps
+- `tmp/` — staging area for new files
+
+What names content is kept by each client in its state directory
+(`state/` in a local store, or `--state`), with its own format version:
+
 - `packages/<repo>/<hash>` — each repo's index: the id of the package
   imported from the archive with that hash; packages imported from
   files or URLs are in the repo `@arch/@local`
@@ -129,7 +139,7 @@ directory they can write to, with all its contents.
   `archlinux-keyring` package they are from)
 - `repos/<repo>/` — a repo's configuration and a record of each version of
   its database that was synced (the database itself is a blob)
-- `tmp/` — staging area for new files
+- `tmp/` — files being written, and the snapshots `skl run` takes
 
 `<repo>` is the repo's id, `@FORMAT/NAME`: each package format has its
 own namespace, so the Arch repo `core` is `@arch/core`. `skl repo list`

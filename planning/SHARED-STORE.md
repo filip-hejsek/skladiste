@@ -2,8 +2,8 @@
 
 Design for one store shared by the users of a machine (e.g. a
 system-wide store on a laptop), so that no file is stored twice. A
-daemon owns the store; each user's `skl` is a client of it. Nothing of
-this is implemented. The order of work is at the end.
+daemon owns the store; each user's `skl` is a client of it. The order
+of work, and how far it got, is at the end.
 
 ## Goals and trust
 
@@ -55,11 +55,12 @@ The daemon keeps flat sets of roots; labels are only in the client.
   stores) don't replace each other's roots. Processes sharing a state
   directory coordinate by a lock of the client's.
 - The client's labels are the truth; roots are derived from them. A root
-  is added before its label is written and removed after its label is
-  removed, so a crash leaves only extra roots (garbage kept), never a
-  label without a root. The client adds and removes single roots as it
-  goes and now and then (before a GC) replaces its whole set with the
-  one its labels give, which drops leftovers.
+  is added before its label is written, so a crash leaves only extra
+  roots (garbage kept), never a label without a root. The client adds
+  single roots as it goes; removing one would need to know that no other
+  label names the same id (a package in two repos' indexes is one
+  object), so roots of removed labels go when the client (before a GC)
+  replaces its whole set with the one its labels give.
 - A root must name content that exists. A root only keeps content, so a
   user's roots can cost disk space but not change or remove what others
   use.
@@ -84,10 +85,13 @@ The daemon keeps flat sets of roots; labels are only in the client.
 
 - A connection is a session. Uploads use the import worker's protocol:
   blobs streamed (`BEGIN`, `CHUNK`s) and referred to by their position
-  in the stream (`BlobId`), then objects as a list of references and a
-  body; the daemon resolves positions, encodes the object canonically
+  in the stream (`BlobId`); committing a batch of them answers with
+  their hashes, which resolve the positions. Objects are then sent as a
+  list of references (hashes) and a body; the daemon checks that each
+  reference exists (below), encodes the object canonically
   (`object::encode`) and returns its id. Clients never send hashes the
-  daemon takes on trust, and can't write a non-canonical object.
+  daemon takes on trust (a reference is only checked to exist, which is
+  all it claims), and can't write a non-canonical object.
 - The daemon checks that every reference of an object exists: a
   reachable object that is missing stops the GC (Garbage collection in
   DECISIONS.md), which would stop it for everyone.
@@ -188,7 +192,10 @@ labels when they migrate their state. Open until needed.
 
 1. Split the store in process: content (blobs, objects, roots) and the
    client's state (labels), each with its own format version; root sets
-   and temporary roots replace the `flock`.
+   and temporary roots replace the `flock`. Done (Store and Garbage
+   collection in DECISIONS.md): `store::server::Server` is the daemon's
+   side, used in-process for a local store, which still holds the
+   `flock` against other processes, whose sessions it can't see.
 2. The daemon, its protocol and the systemd units; the client's choice
    between a local store and the daemon (open: how it is configured).
 3. The shared download index.
