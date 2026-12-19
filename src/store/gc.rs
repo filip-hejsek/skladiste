@@ -378,6 +378,7 @@ mod tests {
     use super::*;
     use crate::repo::SyncRecord;
     use crate::state::{self, GcOptions, State};
+    use crate::store::server::ref_name;
     use crate::store::{InUse, Owner, Store};
 
     fn blob(store: &Store, content: &str) -> Hash {
@@ -593,6 +594,83 @@ mod tests {
         let b = server.session(1, None).unwrap();
         b.add_blob(&mut &b"after"[..], None, false).unwrap();
         assert!(server.lock_pins().take_log().is_empty());
+    }
+
+    #[test]
+    fn sessions_add_while_it_collects() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        /// Counts a worker as finished when dropped, also by a panic.
+        struct Finished<'a>(&'a AtomicUsize);
+        impl Drop for Finished<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        Store::init_path(path).unwrap();
+        let server = Arc::new(Server::open_path(path, true).unwrap());
+        let finished = AtomicUsize::new(0);
+        let collections = std::thread::scope(|s| {
+            let collector = s.spawn(|| {
+                let session = server.session(1, Some("gc")).unwrap();
+                let options = Options {
+                    roots: Some(vec![]),
+                    dry_run: false,
+                };
+                let mut n = 0;
+                while finished.load(Ordering::Relaxed) < 4 {
+                    session.gc(&options).unwrap();
+                    n += 1;
+                }
+                n
+            });
+            let workers: Vec<_> = (0..4)
+                .map(|t| {
+                    let (server, finished) = (&server, &finished);
+                    s.spawn(move || {
+                        let _finished = Finished(finished);
+                        for i in 0..300 {
+                            // Content that earlier, gone sessions added: garbage
+                            // that a GC may be removing.
+                            let session = server.session(1, None).unwrap();
+                            let data = format!("blob {}", (i + t) % 10);
+                            let blob = session.add_blob(&mut data.as_bytes(), None, i % 2 == 0);
+                            let blob = blob.unwrap().hash;
+                            let mut batch = session.batch();
+                            batch
+                                .add_blob(&mut format!("batch {}", i % 7).as_bytes(), false)
+                                .unwrap();
+                            let (batched, _) = batch.commit().unwrap();
+                            let body = json!([{"#": 0}, {"#": 1}]);
+                            let refs = [Ref::Blob(blob), Ref::Blob(batched[0].hash)];
+                            let obj = session.add_object(&refs, &body).unwrap();
+                            session.pin(&[Ref::Object(obj)]).unwrap();
+                            for r in [
+                                Ref::Blob(blob),
+                                Ref::Blob(batched[0].hash),
+                                Ref::Object(obj),
+                            ] {
+                                assert!(
+                                    server.files().exists(&ref_name(r)).unwrap(),
+                                    "{r:?} is gone"
+                                );
+                            }
+                        }
+                    })
+                })
+                .collect();
+            let collections = collector.join().unwrap();
+            for w in workers {
+                w.join().unwrap();
+            }
+            collections
+        });
+        assert!(collections > 1);
+        // Everything is garbage now.
+        let session = server.session(1, Some("gc")).unwrap();
+        let report = session.gc(&Options::default()).unwrap();
+        assert_eq!((report.blobs.kept, report.objects.kept), (0, 0));
     }
 
     #[test]

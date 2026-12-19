@@ -21,7 +21,7 @@ use super::protocol::{self, *};
 use crate::format::FormatVersion;
 use crate::manifest::{BlobId, Content, Hash};
 use crate::object::Ref;
-use crate::store::Committed;
+use crate::store::{Added, Committed};
 
 /// A connection: a session of the daemon.
 struct Conn {
@@ -149,6 +149,30 @@ impl Pool {
         result
     }
 
+    /// Add a blob on its own (see [`crate::store::Store::add_blob`]).
+    pub fn add_blob(&self, size: u64, content: &mut dyn Read, sha256: bool) -> Result<Added> {
+        let mut conn = self.take()?;
+        let mut buf = vec![0; CHUNK_SIZE];
+        if let Err(e) = send_blob(&mut conn.writer, BLOB, size, content, sha256, &mut buf) {
+            let sent = protocol::write_frame(&mut conn.writer, ABORT, &[])
+                .and_then(|()| conn.writer.flush());
+            if sent.is_ok() {
+                self.put(conn);
+            }
+            return Err(e);
+        }
+        let result = conn
+            .writer
+            .flush()
+            .context("writing to the daemon")
+            .and_then(|()| protocol::read_reply(&mut conn.reader));
+        match &result {
+            Err(e) if e.downcast_ref::<Remote>().is_none() => {}
+            _ => self.put(conn),
+        }
+        result
+    }
+
     /// Add an object (see [`crate::store::Store::add_object`]).
     pub fn add_object(&self, refs: &[Ref], body: &serde_json::Value) -> Result<Hash> {
         #[derive(Serialize)]
@@ -170,6 +194,51 @@ impl Pool {
     }
 }
 
+/// Send a blob of `size` bytes from `content` as `tag` ([`BEGIN`] or
+/// [`BLOB`]) and [`CHUNK`]s. Fails, before the last chunk is sent, if
+/// `content` doesn't yield exactly `size` bytes; then the daemon is still
+/// in the blob (or was sent nothing), so an [`ABORT`] drops it.
+fn send_blob(
+    w: &mut impl Write,
+    tag: u8,
+    size: u64,
+    content: &mut dyn Read,
+    sha256: bool,
+    buf: &mut [u8],
+) -> Result<()> {
+    let at_end = |content: &mut dyn Read| -> Result<()> {
+        let mut extra = [0u8; 1];
+        ensure!(
+            content.read(&mut extra)? == 0,
+            "a blob of {size} bytes had more"
+        );
+        Ok(())
+    };
+    if size == 0 {
+        at_end(content)?;
+    }
+    let mut begin = [0u8; 9];
+    begin[..8].copy_from_slice(&size.to_le_bytes());
+    begin[8] = if sha256 { SHA256 } else { 0 };
+    protocol::write_frame(w, tag, &begin)?;
+    let mut left = size;
+    while left > 0 {
+        let want = buf.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+        let n = match content.read(&mut buf[..want]) {
+            Ok(0) => bail!("a blob of {size} bytes ended after {}", size - left),
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        };
+        left -= n as u64;
+        if left == 0 {
+            at_end(content)?;
+        }
+        protocol::write_frame(w, CHUNK, &buf[..n])?;
+    }
+    Ok(())
+}
+
 /// Blobs streamed to the daemon (see [`crate::store::Batch`]).
 pub struct Batch<'a> {
     pool: &'a Pool,
@@ -186,35 +255,15 @@ impl Batch<'_> {
     /// fail.
     pub fn add_blob(&mut self, size: u64, content: &mut dyn Read, sha256: bool) -> Result<BlobId> {
         let conn = self.conn.as_mut().context("the batch failed earlier")?;
-        let w = &mut conn.writer;
-        let result = (|| -> Result<()> {
-            let mut begin = [0u8; 9];
-            begin[..8].copy_from_slice(&size.to_le_bytes());
-            begin[8] = if sha256 { SHA256 } else { 0 };
-            protocol::write_frame(w, BEGIN, &begin)?;
-            let mut left = size;
-            while left > 0 {
-                let want = self
-                    .buf
-                    .len()
-                    .min(usize::try_from(left).unwrap_or(usize::MAX));
-                let n = match content.read(&mut self.buf[..want]) {
-                    Ok(0) => bail!("a blob of {size} bytes ended after {}", size - left),
-                    Ok(n) => n,
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(e) => return Err(e.into()),
-                };
-                protocol::write_frame(w, CHUNK, &self.buf[..n])?;
-                left -= n as u64;
-            }
-            let mut extra = [0u8; 1];
-            ensure!(
-                content.read(&mut extra)? == 0,
-                "a blob of {size} bytes had more"
-            );
-            Ok(())
-        })();
-        if let Err(e) = result {
+        let sent = send_blob(
+            &mut conn.writer,
+            BEGIN,
+            size,
+            content,
+            sha256,
+            &mut self.buf,
+        );
+        if let Err(e) = sent {
             self.abort();
             return Err(e);
         }

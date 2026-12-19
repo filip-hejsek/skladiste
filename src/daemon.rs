@@ -298,14 +298,10 @@ fn requests(session: &Session, io: &mut Streams, uid: u32, admin: u32) -> Result
         };
         match tag {
             BEGIN => {
-                ensure!(len == 9, "a BEGIN of {len} bytes");
-                let mut begin = [0u8; 9];
-                io.reader.read_exact(&mut begin)?;
-                let flags = begin[8];
-                ensure!(flags & !SHA256 == 0, "unknown flags {flags:#x}");
+                let (size, sha256) = read_begin(&mut io.reader, len)?;
                 let mut blob = Chunks {
                     reader: &mut io.reader,
-                    left: u64::from_le_bytes(begin[..8].try_into().unwrap()),
+                    left: size,
                     remaining: 0,
                     end: None,
                 };
@@ -313,7 +309,7 @@ fn requests(session: &Session, io: &mut Streams, uid: u32, admin: u32) -> Result
                     batch = BatchState::Open(session.batch());
                 }
                 if let BatchState::Open(b) = &mut batch
-                    && let Err(e) = b.add_blob(&mut blob, flags & SHA256 != 0)
+                    && let Err(e) = b.add_blob(&mut blob, sha256)
                     && blob.end.is_none()
                 {
                     batch = BatchState::Failed(e);
@@ -323,6 +319,22 @@ fn requests(session: &Session, io: &mut Streams, uid: u32, admin: u32) -> Result
                 match blob.end.take() {
                     None => {}
                     Some(End::Abort) => batch = BatchState::None,
+                    Some(End::Bad(e)) => return Err(e),
+                }
+            }
+            BLOB => {
+                let (size, sha256) = read_begin(&mut io.reader, len)?;
+                let mut blob = Chunks {
+                    reader: &mut io.reader,
+                    left: size,
+                    remaining: 0,
+                    end: None,
+                };
+                let result = session.add_blob(&mut blob, Some(size), sha256);
+                blob.drain()?;
+                match blob.end.take() {
+                    None => io.reply(result)?,
+                    Some(End::Abort) => {}
                     Some(End::Bad(e)) => return Err(e),
                 }
             }
@@ -389,6 +401,18 @@ fn requests(session: &Session, io: &mut Streams, uid: u32, admin: u32) -> Result
             }
         }
     }
+}
+
+/// The payload of a [`BEGIN`] or [`BLOB`] of `len` bytes: the blob's size
+/// and whether to index it by its SHA-256.
+fn read_begin(r: &mut impl Read, len: usize) -> Result<(u64, bool)> {
+    ensure!(len == 9, "a blob's start of {len} bytes");
+    let mut begin = [0u8; 9];
+    r.read_exact(&mut begin)?;
+    let flags = begin[8];
+    ensure!(flags & !SHA256 == 0, "unknown flags {flags:#x}");
+    let size = u64::from_le_bytes(begin[..8].try_into().unwrap());
+    Ok((size, flags & SHA256 != 0))
 }
 
 /// Only the daemon's own user and root manage root sets.

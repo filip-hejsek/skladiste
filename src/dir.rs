@@ -271,14 +271,17 @@ impl Dir {
         self.list_dir(path)
     }
 
-    /// Entries of the directory `path` with their types, unsorted.
+    /// Entries of the directory `path` with their types, unsorted. An
+    /// entry removed between listing and checking it is left out.
     pub(crate) fn typed_entries(&self, path: &str) -> Result<Vec<(String, FileType)>> {
         let mut entries = Vec::new();
         for name in self.list_dir(path)? {
             let full = format!("{path}/{name}");
-            let stat = rustix::fs::statat(&self.fd, full.as_str(), AtFlags::SYMLINK_NOFOLLOW)
-                .with_context(|| format!("checking {full}"))?;
-            entries.push((name, FileType::from_raw_mode(stat.st_mode)));
+            match rustix::fs::statat(&self.fd, full.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(stat) => entries.push((name, FileType::from_raw_mode(stat.st_mode))),
+                Err(Errno::NOENT) => {}
+                Err(e) => return Err(e).with_context(|| format!("checking {full}")),
+            }
         }
         Ok(entries)
     }

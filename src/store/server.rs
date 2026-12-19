@@ -401,16 +401,33 @@ impl Server {
     fn publish(&self, file: &File, dest: &str) -> Result<bool> {
         rustix::fs::fchmod(file, Mode::from_raw_mode(0o444))?;
         dir::sync_unnamed(file).with_context(|| format!("writing {dest}"))?;
-        let (subdir, _) = dest.rsplit_once('/').unwrap();
-        dir::mkdir_exist_ok(self.dir.fd(), subdir, FANOUT_MODE)
-            .with_context(|| format!("creating {subdir}"))?;
         // Another session may have added the same file since it was found
         // missing; linking never replaces it.
-        match self.dir.link(file, dest) {
-            Ok(()) => Ok(true),
-            Err(Errno::EXIST) => Ok(false),
-            Err(e) => Err(e).with_context(|| format!("linking {dest}")),
+        self.link_in_dir(dest, FANOUT_MODE, || self.dir.link(file, dest))
+    }
+
+    /// Give a file the name `dest` with `link`, creating its directory
+    /// (with `mode`) first; returns false if the name was taken. The GC
+    /// removes fan-out directories it emptied, also between creating one
+    /// and linking into it, so then this creates it again.
+    fn link_in_dir(
+        &self,
+        dest: &str,
+        mode: u32,
+        link: impl Fn() -> Result<(), Errno>,
+    ) -> Result<bool> {
+        let (subdir, _) = dest.rsplit_once('/').unwrap();
+        for _ in 0..3 {
+            dir::mkdir_exist_ok(self.dir.fd(), subdir, mode)
+                .with_context(|| format!("creating {subdir}"))?;
+            match link() {
+                Ok(()) => return Ok(true),
+                Err(Errno::EXIST) => return Ok(false),
+                Err(Errno::NOENT) => continue,
+                Err(e) => return Err(e).with_context(|| format!("linking {dest}")),
+            }
         }
+        bail!("linking {dest}: its directory keeps disappearing")
     }
 
     /// Record that the blob `hash`, which is in the store, has the SHA-256
@@ -426,16 +443,11 @@ impl Server {
             }
             dir::remove_file(self.dir.fd(), &name)?;
         }
-        let (subdir, _) = name.rsplit_once('/').unwrap();
-        dir::mkdir_exist_ok(self.dir.fd(), subdir, 0o700)
-            .with_context(|| format!("creating {subdir}"))?;
         let mut file = self.dir.unnamed_file(0o600)?;
         io::Write::write_all(&mut file, format!("{hash}\n").as_bytes())
             .with_context(|| format!("writing {name}"))?;
-        match self.dir.link(&file, &name) {
-            Ok(()) | Err(Errno::EXIST) => Ok(()),
-            Err(e) => Err(e).with_context(|| format!("linking {name}")),
-        }
+        self.link_in_dir(&name, 0o700, || self.dir.link(&file, &name))?;
+        Ok(())
     }
 
     /// The directory of the root set `set` of user `uid`.
@@ -894,16 +906,9 @@ impl Batch<'_> {
         // removed when the batch is dropped.
         while let Some((tmp, hash, size)) = self.staged.pop() {
             let dest = blob_name(&hash);
-            let (subdir, _) = dest.rsplit_once('/').unwrap();
-            let linked = dir::mkdir_exist_ok(dir, subdir, FANOUT_MODE)
-                .with_context(|| format!("creating {subdir}"))
-                .and_then(
-                    |()| match rustix::fs::linkat(dir, &tmp, dir, &dest, AtFlags::empty()) {
-                        Ok(()) => Ok(true),
-                        Err(Errno::EXIST) => Ok(false),
-                        Err(e) => Err(e).with_context(|| format!("linking {dest}")),
-                    },
-                );
+            let linked = session.server.link_in_dir(&dest, FANOUT_MODE, || {
+                rustix::fs::linkat(dir, &tmp, dir, &dest, AtFlags::empty())
+            });
             dir::remove_file(dir, &tmp)?;
             if linked? {
                 committed.blobs += 1;

@@ -153,7 +153,10 @@ real one and replace it. What the design needs to cover:
 ## Shared store
 
 One store shared by a machine's users, with a daemon as its only
-writer: planned in planning/SHARED-STORE.md (order of work at its end).
+writer: planned in planning/SHARED-STORE.md. Its first three steps are
+done; left are the stable versions of the store format, the daemon's
+files and the protocol (a release decision), and its open questions
+(limits on what a user can make the daemon do, among them).
 
 ## Sandboxing
 

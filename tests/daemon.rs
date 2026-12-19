@@ -214,8 +214,12 @@ fn serves_a_store() {
     let mut batch = store.batch().unwrap();
     batch.add_blob(3, &mut &b"fff"[..]).unwrap();
     drop(batch);
-    // A blob of another size than given.
+    // A blob of another size than given, or whose content fails.
     assert!(store.add_blob(&mut &b"abc"[..], 2).is_err());
+    assert!(store.add_blob(&mut &b"abc"[..], 4).is_err());
+    assert!(store.add_blob(&mut &b"x"[..], 0).is_err());
+    assert!(store.add_blob(&mut Failing(b"gg"), 3).is_err());
+    assert!(store.open_blob(&hash_reader(&b"ab"[..]).unwrap()).is_err());
     assert!(store.add_bytes(b"after").unwrap().new);
     assert!(tmp_is_empty(&dir.join("store")));
     assert!(store.open_blob(&hash_reader(&b"ccc"[..]).unwrap()).is_err());

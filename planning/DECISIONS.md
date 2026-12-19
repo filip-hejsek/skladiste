@@ -181,8 +181,13 @@ are in BUGS.md.
   session pins content before looking for it (or linking it), so what it
   relies on is either marked or was gone before it looked; a temporary
   root that isn't in the store (yet) is kept by name. Only one GC runs at
-  a time. This replaces the store's `flock` as the GC's guard within the
-  store's process: its reason, that an add finding a blob present leaves
+  a time. The sweep removes fan-out directories it emptied, so linking
+  into one creates it again if it vanished (`Server::link_in_dir`), and
+  entries that vanish while a directory is listed are skipped. A test
+  (`sessions_add_while_it_collects`) has threads add content that earlier
+  sessions left as garbage while another collects in a loop; without the
+  log of pins it fails every time. This replaces the store's `flock` as
+  the GC's guard within the store's process: its reason, that an add finding a blob present leaves
   no trace, no longer holds when every add goes through a session. A
   local store still needs the `flock` (Store) against other processes,
   whose sessions it doesn't see. Rejected: sparing what was added during
@@ -250,7 +255,12 @@ A store shared by a machine's users has a daemon as its only writer
   version, the store's id and the store's directory fd (`SCM_RIGHTS`), or
   an error naming both sides' versions. Blobs are `BEGIN` and `CHUNK`s
   without an answer; `COMMIT` answers with their contents; `ABORT` drops
-  a batch, also within a blob (the client's content failed). An error in
+  a batch, also within a blob (the client's content failed, which the
+  client finds before sending the last chunk). A blob on its own
+  (`BLOB`: a download, a repo database, keyring files) is answered at
+  once and synced with `fdatasync`, as in a local store, not with a
+  batch's `syncfs`, which on a shared store waits for every user's
+  writes. An error in
   a batch is answered at its `COMMIT`, so the daemon never writes while
   the client may be blocked writing blobs. Other requests (objects,
   pins, roots, GC, root sets) are answered with JSON or an error, after

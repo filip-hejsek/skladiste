@@ -23,6 +23,10 @@
 //!   gets no answer. [`ABORT`], in a blob or between blobs, drops the
 //!   batch, also without an answer.
 //! - [`COMMIT`]: commit the batch; answered with [`Committed`].
+//! - [`BLOB`] with a size and flags as [`BEGIN`], then [`CHUNK`]s: a blob
+//!   on its own, synced by itself rather than with a batch's `syncfs`
+//!   (which waits for every user's writes); answered with
+//!   [`Added`](crate::store::Added), unless an [`ABORT`] in it drops it.
 //! - [`OBJECT`] ([`NewObject`]): answered with the object's id.
 //! - [`PIN`], [`ADD_ROOTS`] (a list of [`Ref`]):
 //!   answered with `null`.
@@ -66,6 +70,7 @@ pub const GC: u8 = 0x27;
 pub const ROOT_SETS: u8 = 0x28;
 pub const DROP_ROOT_SET: u8 = 0x29;
 pub const FIND_SHA256: u8 = 0x2a;
+pub const BLOB: u8 = 0x2b;
 
 /// The flag of [`BEGIN`] that indexes a blob by its SHA-256.
 pub const SHA256: u8 = 1;

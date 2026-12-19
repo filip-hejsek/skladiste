@@ -93,7 +93,7 @@ pub(crate) fn lock_dir(dir: impl AsFd, exclusive: bool, what: &'static str) -> R
 }
 
 /// Result of adding one blob.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Added {
     pub hash: Hash,
     pub size: u64,
@@ -367,17 +367,7 @@ impl Store {
     fn add_blob_indexed(&self, content: &mut dyn Read, size: u64, sha256: bool) -> Result<Added> {
         match &self.backend {
             Backend::Local(session) => session.add_blob(content, Some(size), sha256),
-            Backend::Daemon(_) => {
-                let mut batch = self.batch()?;
-                batch.add(size, content, sha256)?;
-                let (blobs, committed) = batch.commit()?;
-                let Content { hash, size } = blobs[0];
-                Ok(Added {
-                    hash,
-                    size,
-                    new: committed.blobs > 0,
-                })
-            }
+            Backend::Daemon(pool) => pool.add_blob(size, content, sha256),
         }
     }
 
