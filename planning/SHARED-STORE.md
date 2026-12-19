@@ -197,17 +197,20 @@ labels when they migrate their state. Open until needed.
    side, used in-process for a local store, which still holds the
    `flock` against other processes, whose sessions it can't see.
 2. The daemon, its protocol and the systemd units; the client's choice
-   between a local store and the daemon (open: how it is configured).
+   between a local store and the daemon. Done (Daemon in DECISIONS.md).
 3. The shared download index.
 4. Make the store format, the daemon's files and the protocol stable
    (version 1 of each).
 
 ## Open
 
-- How a client chooses a local store or the daemon.
 - Disk space: a user can fill the shared disk, and with deduplication it
   isn't clear whom a blob counts against. A first limit: the daemon
   refuses uploads below some free space.
+- Other limits on what a user can make the daemon do: connections (each
+  a thread), memory (a message can be as large as an object, 1 GiB).
+- The directory for `skl run`'s snapshots is the state's `tmp/`, not one
+  configured apart, so it can't be mounted `nosuid,nodev` on its own.
 - Shared trusted imports: the daemon running the import worker (archive
   bytes in, manifest out, deterministic and sandboxed) would make the
   index from archive hash to manifest trustworthy for all users, saving

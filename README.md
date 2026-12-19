@@ -60,6 +60,15 @@ skl arch build --fetch --repo core --repo extra -o image filesystem bash coreuti
 skl run image bash
 ```
 
+A store can also be shared by the users of a machine, so that no file
+is stored twice: the daemon (`skl daemon serve`, set up by the systemd
+units in `dist/systemd/`) owns it, and each user's `skl` is a client of
+it. Without `--store` (`SKL_STORE`), skl uses the daemon at
+`/run/skl/socket` (or `--daemon SOCKET`), with the user's state in
+`~/.local/state/skl/`; `skl init` sets that up. The images must be on the
+store's btrfs filesystem (e.g. a btrfs root with `/home` as one of its
+subvolumes).
+
 `skl run` runs the program as root in the image, without network or a
 view of the host. When skl isn't root, changing owners to other ids fails
 there. Afterwards it lists what the program added, modified and removed,
@@ -122,11 +131,12 @@ The store holds content, named by its hash:
   objects they refer to, and a JSON body. A package's id is the hash of
   its manifest.
 - `roots/<uid>/<set>/` — what each state directory's labels name, which
-  garbage collection keeps
+  garbage collection keeps (`skl roots list`)
 - `tmp/` — staging area for new files
 
 What names content is kept by each client in its state directory
-(`state/` in a local store, or `--state`), with its own format version:
+(`state/` in a local store, `~/.local/state/skl/VERSION` with the daemon,
+or `--state`), with its own format version:
 
 - `packages/<repo>/<hash>` — each repo's index: the id of the package
   imported from the archive with that hash; packages imported from

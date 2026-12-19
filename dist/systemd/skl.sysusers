@@ -1,0 +1,2 @@
+# The skl daemon's user (install as /usr/lib/sysusers.d/skl.conf).
+u skl - "skl store daemon" /var/lib/skl

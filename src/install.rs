@@ -36,7 +36,8 @@ pub struct Report {
 }
 
 /// Create a new subvolume named `name` in the directory `parent` and
-/// install the packages with ids `packages` into it, in that order. A
+/// install the packages with ids `packages` into it, in that order; `parent`
+/// must be on the store's btrfs filesystem. A
 /// path in two ordinary packages is an error, except directories, where
 /// the first wins; an overlay ([`Package::overlay`]) replaces and removes
 /// paths of the packages before it. The packages are pinned in `store`'s
@@ -61,6 +62,8 @@ pub fn build(
         .map(|id| store.load_package(id))
         .collect::<Result<Vec<_>>>()?;
     let plan: Vec<&Entry> = merge(&packages)?.into_values().collect();
+    // Files are reflinked from the store.
+    btrfs::ensure_same_filesystem(store.dir(), "the store", parent, "the image")?;
     btrfs::create_subvolume_at(parent, name).context("creating subvolume")?;
     let root = rustix::fs::openat(
         parent,

@@ -87,6 +87,7 @@ fn main(mut args: Args) -> Result<Vec<u8>> {
         // ioctls such as subvolume creation that work on any fd.
         ioctls: &[libc::FICLONE],
         max_memory: Some(MAX_MEMORY),
+        threads: false,
     };
     sandbox::confine(args.layers, &policy)?;
     // SAFETY: the supervisor passes the plan as fd 0.

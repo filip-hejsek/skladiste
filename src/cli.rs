@@ -9,7 +9,7 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use clap::{Parser, Subcommand};
 
 use skladiste::btrfs;
@@ -19,24 +19,33 @@ use skladiste::http::RootCerts;
 use skladiste::jobs::default_jobs;
 use skladiste::state::{GcOptions, NotAState, State};
 use skladiste::store::server::Server;
-use skladiste::store::{InUse, NotAStore, Store, VersionProblem, WrongVersion};
+use skladiste::store::{InUse, NotAStore, Owner, Store, VersionProblem, WrongVersion};
 use skladiste::worker::Workers;
 
 pub(crate) mod arch;
+pub(crate) mod daemon;
 pub(crate) mod image;
 
 #[derive(Parser)]
 #[command(name = "skl", about = "Content-addressed package manager on btrfs")]
 pub(crate) struct Cli {
-    /// Store directory of a local store, which this user owns (must be on
-    /// the same btrfs filesystem as images).
-    #[arg(long, env = "SKL_STORE")]
+    /// Directory of a local store, which this user owns, instead of the
+    /// daemon's store (must be on the same btrfs filesystem as images).
+    /// For `skl daemon`, the daemon's store.
+    #[arg(long, env = "SKL_STORE", value_name = "DIR")]
     store: Option<PathBuf>,
 
+    /// Socket of the daemon whose store to use, unless --store is given
+    /// [default: /run/skl/socket].
+    #[arg(long, env = "SKL_DAEMON", value_name = "SOCKET")]
+    daemon: Option<PathBuf>,
+
     /// State directory: the repos, package indexes, keyrings and downloads
-    /// of this client of the store [default: state/ in the store
-    /// directory]. Must be on the store's filesystem for `skl run` and
-    /// builds that run package code.
+    /// of this client of the store [default: state/ in a local store's
+    /// directory, otherwise $XDG_STATE_HOME/skl/VERSION, or
+    /// ~/.local/state/skl/VERSION, for the version of its format]. Must
+    /// be on the store's filesystem for `skl run` and builds that run
+    /// package code.
     #[arg(long, env = "SKL_STATE", value_name = "DIR")]
     state: Option<PathBuf>,
 
@@ -87,13 +96,14 @@ pub(crate) struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Set up a store in the directory given with --store (or SKL_STORE),
-    /// and the state directory, creating the directories if needed. Other
-    /// commands need them set up this way. In an existing store or state
-    /// directory, it creates the parts of the layout that are missing.
+    /// Set up the state directory, and a local store in the directory given
+    /// with --store (or SKL_STORE), creating the directories if needed.
+    /// Other commands need them set up this way. In an existing store or
+    /// state directory, it creates the parts of the layout that are
+    /// missing.
     Init,
-    /// Migrate the store and the state directory to the format versions
-    /// this skl uses.
+    /// Migrate the state directory, and a local store, to the format
+    /// versions this skl uses.
     ///
     /// Fails if another skl process uses them. A development build of skl
     /// uses development versions of the formats: migrating to them needs
@@ -124,6 +134,13 @@ enum Command {
     },
     /// Arch Linux packages: repos, importing, and building images.
     Arch(arch::ArchArgs),
+    /// The daemon that owns a store shared by a machine's users.
+    Daemon(daemon::DaemonArgs),
+    /// The store's root sets: what each state directory's labels refer to.
+    Roots {
+        #[command(subcommand)]
+        command: daemon::RootsCommand,
+    },
     /// Images built from image specs.
     Image(image::ImageArgs),
     /// Manage repos of all package formats.
@@ -197,37 +214,48 @@ pub(crate) fn run(cli: Cli) -> Result<ExitCode> {
         downloads.per_origin = n;
     }
     workers.set_downloads(downloads);
-    let store_path = cli
-        .store
-        .as_deref()
-        .context("no store given (--store or SKL_STORE)")?;
-    let state_path = match &cli.state {
-        Some(path) => path.clone(),
-        None => store_path.join("state"),
-    };
     let jobs = cli.jobs.unwrap_or_else(default_jobs);
-    let client = || Client::open(store_path, &state_path, false);
+    if let Command::Daemon(args) = cli.command {
+        #[cfg(feature = "insecure")]
+        let insecure = (cli.insecure_no_landlock, cli.insecure_no_seccomp);
+        #[cfg(not(feature = "insecure"))]
+        let insecure = (false, false);
+        return daemon::run(args, cli.store.as_deref(), cli.daemon.as_deref(), insecure);
+    }
+    let place = Place::new(
+        cli.store.as_deref(),
+        cli.daemon.as_deref(),
+        cli.state.as_deref(),
+    )?;
+    let client = || Client::open(&place, false);
     match cli.command {
         Command::Init => {
-            let server = Server::init_path(store_path).map_err(migrate_hint)?;
-            State::init_path(&state_path, server.id()).map_err(migrate_hint)?;
+            let id = match &place.store {
+                StorePlace::Local(path) => Server::init_path(path)
+                    .map_err(migrate_hint)?
+                    .id()
+                    .to_owned(),
+                StorePlace::Daemon(..) => place.connect(&Default::default())?.id().to_owned(),
+            };
+            State::init_path(&place.state, &id).map_err(migrate_hint)?;
         }
         Command::Migrate { dev } => {
-            let store = Server::migrate_path(store_path, dev).map_err(migrate_hint)?;
-            report_migrated("the store", &store);
-            let state = State::migrate_path(&state_path, dev).map_err(migrate_hint)?;
+            if let StorePlace::Local(path) = &place.store {
+                let store = Server::migrate_path(path, dev).map_err(migrate_hint)?;
+                report_migrated("the store", &store);
+            }
+            let state = State::migrate_path(&place.state, dev).map_err(migrate_hint)?;
             report_migrated("the state directory", &state);
         }
         Command::Gc {
             keep_syncs,
             dry_run,
         } => {
-            let client = Client::open(store_path, &state_path, true).map_err(|e| {
-                match e.downcast_ref::<InUse>() {
+            let client =
+                Client::open(&place, true).map_err(|e| match e.downcast_ref::<InUse>() {
                     Some(_) => anyhow!("{e:#}; try again when it's done"),
                     None => e,
-                }
-            })?;
+                })?;
             let options = GcOptions {
                 keep_syncs,
                 dry_run,
@@ -250,6 +278,8 @@ pub(crate) fn run(cli: Cli) -> Result<ExitCode> {
             );
         }
         Command::Arch(args) => arch::run(args, &workers, &client()?, jobs)?,
+        Command::Daemon(_) => unreachable!(),
+        Command::Roots { command } => daemon::roots(command, &place)?,
         Command::Image(args) => image::run(args, &workers, &client()?, jobs)?,
         Command::Repo {
             command: RepoCommand::List,
@@ -272,6 +302,92 @@ pub(crate) fn run(cli: Cli) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// Where the store and this client's state are.
+pub(crate) struct Place {
+    pub(crate) store: StorePlace,
+    pub(crate) state: PathBuf,
+}
+
+pub(crate) enum StorePlace {
+    /// A local store in this directory.
+    Local(PathBuf),
+    /// The store of the daemon listening at this socket; `true` if it was
+    /// given rather than the default.
+    Daemon(PathBuf, bool),
+}
+
+impl Place {
+    /// Where the options say the store and the state are (see [`Cli`]).
+    fn new(store: Option<&Path>, daemon: Option<&Path>, state: Option<&Path>) -> Result<Place> {
+        let store = match (store, daemon) {
+            (Some(_), Some(_)) => bail!(
+                "both a local store (--store or SKL_STORE) and a daemon (--daemon or SKL_DAEMON) \
+                 are given"
+            ),
+            (Some(path), None) => StorePlace::Local(path.to_owned()),
+            (None, Some(path)) => StorePlace::Daemon(path.to_owned(), true),
+            (None, None) => StorePlace::Daemon(PathBuf::from(skladiste::daemon::SOCKET), false),
+        };
+        let state = match (state, &store) {
+            (Some(path), _) => path.to_owned(),
+            (None, StorePlace::Local(path)) => path.join("state"),
+            (None, StorePlace::Daemon(..)) => default_state()?,
+        };
+        Ok(Place { store, state })
+    }
+
+    /// Connect to the daemon's store, or open the local store.
+    pub(crate) fn connect(&self, owner: &Owner) -> Result<Store> {
+        self.open_store(owner, false)
+    }
+
+    fn open_store(&self, owner: &Owner, exclusive: bool) -> Result<Store> {
+        match &self.store {
+            StorePlace::Local(path) => {
+                Store::open_local(path, owner, exclusive).map_err(|e| store_error(path, e))
+            }
+            StorePlace::Daemon(socket, given) => Store::connect(socket, owner).map_err(|e| {
+                let missing = e
+                    .root_cause()
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| {
+                        matches!(
+                            e.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                        )
+                    });
+                if missing && !given {
+                    anyhow!(
+                        "{e:#}; give a local store with --store (SKL_STORE) or a daemon's socket \
+                         with --daemon (SKL_DAEMON)"
+                    )
+                } else {
+                    migrate_hint(e)
+                }
+            }),
+        }
+    }
+}
+
+/// The default state directory with a daemon's store:
+/// `$XDG_STATE_HOME/skl/VERSION` or `~/.local/state/skl/VERSION`, so that
+/// builds of different state format versions don't share one.
+fn default_state() -> Result<PathBuf> {
+    let base = match std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => {
+            let home =
+                std::env::var_os("HOME").context("neither XDG_STATE_HOME nor HOME is set")?;
+            PathBuf::from(home).join(".local/state")
+        }
+    };
+    let version = match skladiste::state::format_version() {
+        skladiste::store::FormatVersion::Stable(n) => n.to_string(),
+        skladiste::store::FormatVersion::Dev(s) => s,
+    };
+    Ok(base.join("skl").join(version))
+}
+
 /// The store and this client's state.
 pub(crate) struct Client {
     pub(crate) store: Store,
@@ -279,12 +395,11 @@ pub(crate) struct Client {
 }
 
 impl Client {
-    /// Open the state at `state_path` and the local store at `store_path`
-    /// that it belongs to, both exclusively if `exclusive`.
-    fn open(store_path: &Path, state_path: &Path, exclusive: bool) -> Result<Client> {
-        let state = State::open_path(state_path, exclusive).map_err(state_error)?;
-        let store = Store::open_local(store_path, &state.owner(), exclusive)
-            .map_err(|e| store_error(store_path, e))?;
+    /// Open the state and the store it belongs to, both exclusively if
+    /// `exclusive` (a daemon's store is never opened exclusively).
+    fn open(place: &Place, exclusive: bool) -> Result<Client> {
+        let state = State::open_path(&place.state, exclusive).map_err(state_error)?;
+        let store = place.open_store(&state.owner(), exclusive)?;
         state.check_store(&store)?;
         Ok(Client { store, state })
     }

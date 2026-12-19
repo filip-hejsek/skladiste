@@ -3,6 +3,7 @@
 pub mod arch;
 pub mod btrfs;
 mod bwrap;
+pub mod daemon;
 pub mod diff;
 mod dir;
 pub mod download;

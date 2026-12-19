@@ -590,7 +590,7 @@ pub(crate) fn receive_blobs(
 ) -> Result<(Vec<Content>, Vec<u8>, ImportStats)> {
     let mut stats = ImportStats::default();
     // The blobs get their names when the worker is done (see Batch).
-    let mut batch = store.batch();
+    let mut batch = store.batch()?;
     loop {
         let (tag, len) = read_header(&mut *conn).context("reading from worker")?;
         match tag {

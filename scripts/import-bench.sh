@@ -2,10 +2,13 @@
 # Times importing every package of the test snapshot (scripts/test-mirror.sh
 # fetch) into an empty store, with hyperfine.
 #
-# Usage: import-bench.sh [--runs N] [--jobs J] [--sync] DIR SKL...
+# Usage: import-bench.sh [--runs N] [--jobs J] [--sync] [--daemon] DIR SKL...
 #
 # DIR must be on btrfs; each run uses DIR/store, made anew (and synced to
 # disk, so that one run's writeback doesn't fall on the next) before it.
+# --daemon imports through a daemon serving DIR/store (on DIR/socket, with
+# the state in DIR/state), started anew before each run, instead of into a
+# local store.
 # Each SKL is a skl binary to compare, e.g. target/release/skl and a copy
 # of an earlier build. --jobs is passed as -j (default: skl's). --sync
 # also times a sync of the filesystem after each import, which shows the
@@ -23,6 +26,7 @@ usage() {
 runs=10
 jobs=()
 sync=false
+daemon=false
 while (($#)); do
 	case $1 in
 	--runs)
@@ -37,6 +41,10 @@ while (($#)); do
 		;;
 	--sync)
 		sync=true
+		shift
+		;;
+	--daemon)
+		daemon=true
 		shift
 		;;
 	-*) usage ;;
@@ -61,12 +69,25 @@ fi
 packages=("$snap"/{core,extra}/os/x86_64/*.pkg.tar.zst)
 
 commands=()
+stop_daemon="if [ -e '$dir/daemon.pid' ]; then kill \$(cat '$dir/daemon.pid') 2>/dev/null;"
+stop_daemon+=" while kill -0 \$(cat '$dir/daemon.pid') 2>/dev/null; do sleep 0.01; done;"
+stop_daemon+=" rm '$dir/daemon.pid'; fi"
 for skl in "$@"; do
 	skl=$(realpath "$skl")
-	prepare="rm -rf '$dir/store' && '$skl' --store '$dir/store' init >/dev/null"
-	prepare+=" && '$skl' --store '$dir/store' arch keyring init '$snap/keyring/archlinux' >/dev/null"
+	if $daemon; then
+		client="'$skl' --daemon '$dir/socket' --state '$dir/state'"
+		prepare="$stop_daemon; rm -rf '$dir/store' '$dir/state'"
+		prepare+=" && '$skl' --store '$dir/store' daemon init"
+		prepare+=" && { '$skl' --store '$dir/store' daemon serve --listen '$dir/socket'"
+		prepare+=" >/dev/null 2>&1 & echo \$! >'$dir/daemon.pid'; }"
+		prepare+=" && while ! $client init 2>/dev/null; do sleep 0.01; done"
+	else
+		client="'$skl' --store '$dir/store'"
+		prepare="rm -rf '$dir/store' && $client init >/dev/null"
+	fi
+	prepare+=" && $client arch keyring init '$snap/keyring/archlinux' >/dev/null"
 	prepare+=" && sync -f '$dir'"
-	command="'$skl' --store '$dir/store' arch import ${jobs[*]} ${packages[*]@Q}"
+	command="$client arch import ${jobs[*]} ${packages[*]@Q}"
 	if $sync; then
 		inner="$command 2>/dev/null && sync -f '$dir'"
 		command="sh -c ${inner@Q}"
@@ -75,4 +96,5 @@ for skl in "$@"; do
 done
 echo "${#packages[@]} packages, $(du -chL "${packages[@]}" | tail -n 1 | cut -f 1)" >&2
 hyperfine --runs "$runs" --style basic "${commands[@]}"
-rm -rf "$dir/store"
+sh -c "$stop_daemon"
+rm -rf "$dir/store" "$dir/state"

@@ -212,14 +212,14 @@ fn batches_name_blobs_when_committed() {
             .unwrap()
             .blob
     };
-    let mut first = store.batch();
+    let mut first = store.batch().unwrap();
     assert_eq!(add(&mut first, b"a"), 0);
     assert_eq!(add(&mut first, b"bb"), 1);
     assert_eq!(add(&mut first, b"bb"), 2);
     // Only "bb" is staged, once, and not in the store yet.
     assert_eq!(tmp_entries(), 1);
 
-    let mut second = store.batch();
+    let mut second = store.batch().unwrap();
     add(&mut second, b"bb");
     add(&mut second, b"ccc");
     let (blobs, committed) = first.commit().unwrap();
@@ -238,13 +238,13 @@ fn batches_name_blobs_when_committed() {
     assert!(tmp_is_empty(dir.path()));
 
     // A batch that isn't committed leaves nothing.
-    let mut dropped = store.batch();
+    let mut dropped = store.batch().unwrap();
     add(&mut dropped, b"d");
     drop(dropped);
     assert!(!has(&hash_reader(&b"d"[..]).unwrap()));
     assert!(tmp_is_empty(dir.path()));
     // A blob of another size than claimed fails.
-    let mut batch = store.batch();
+    let mut batch = store.batch().unwrap();
     assert!(batch.add_blob(2, &mut &b"abc"[..]).is_err());
 }
 

@@ -43,6 +43,7 @@ use anyhow::{Context, Result, ensure};
 use rustix::fs::OFlags;
 use rustix::io::Errno;
 
+use crate::daemon::protocol;
 use crate::manifest::{BlobId, Content, Hash, Package};
 use crate::object::{self, Object, Ref};
 use crate::spec::BuildSpec;
@@ -266,6 +267,8 @@ pub struct Store {
 enum Backend {
     /// A store this process writes itself.
     Local(server::Session),
+    /// A store the daemon writes.
+    Daemon(crate::daemon::client::Pool),
 }
 
 /// Who a [`Store`]'s session is for: the root set its roots go to, if
@@ -299,6 +302,17 @@ impl Store {
     /// Use the local store at `path` (see [`server::Server::open_path`]).
     pub fn open_local(path: &Path, owner: &Owner, exclusive: bool) -> Result<Store> {
         Store::local(Arc::new(server::Server::open_path(path, exclusive)?), owner)
+    }
+
+    /// Use the store the daemon listening at `socket` serves, for
+    /// `owner`'s root set.
+    pub fn connect(socket: &Path, owner: &Owner) -> Result<Store> {
+        let (pool, dir, id) = crate::daemon::client::Pool::connect(socket, owner.set.as_deref())?;
+        Ok(Store {
+            reader: Reader::from_dir(dir),
+            id,
+            backend: Backend::Daemon(pool),
+        })
     }
 
     /// [`Store::init_local`] without a root set, for tests and tools.
@@ -343,6 +357,17 @@ impl Store {
     pub fn add_blob(&self, content: &mut dyn Read, size: u64) -> Result<Added> {
         match &self.backend {
             Backend::Local(session) => session.add_blob(content, Some(size)),
+            Backend::Daemon(_) => {
+                let mut batch = self.batch()?;
+                batch.add_blob(size, content)?;
+                let (blobs, committed) = batch.commit()?;
+                let Content { hash, size } = blobs[0];
+                Ok(Added {
+                    hash,
+                    size,
+                    new: committed.blobs > 0,
+                })
+            }
         }
     }
 
@@ -353,13 +378,14 @@ impl Store {
 
     /// Start a [`Batch`] of blobs, whose data is synced together when it is
     /// committed.
-    pub fn batch(&self) -> Batch<'_> {
-        Batch {
+    pub fn batch(&self) -> Result<Batch<'_>> {
+        Ok(Batch {
             inner: match &self.backend {
                 Backend::Local(session) => BatchInner::Local(session.batch()),
+                Backend::Daemon(pool) => BatchInner::Daemon(pool.batch()?),
             },
             count: 0,
-        }
+        })
     }
 
     /// Write the object with `body`, whose references are indexes into
@@ -368,6 +394,7 @@ impl Store {
     pub fn add_object(&self, refs: &[Ref], body: &serde_json::Value) -> Result<Hash> {
         match &self.backend {
             Backend::Local(session) => session.add_object(refs, body),
+            Backend::Daemon(pool) => pool.add_object(refs, body),
         }
     }
 
@@ -391,6 +418,7 @@ impl Store {
     pub fn pin(&self, refs: &[Ref]) -> Result<()> {
         match &self.backend {
             Backend::Local(session) => session.pin(refs),
+            Backend::Daemon(pool) => pool.request(protocol::PIN, &refs),
         }
     }
 
@@ -400,6 +428,7 @@ impl Store {
     pub fn add_roots(&self, refs: &[Ref]) -> Result<()> {
         match &self.backend {
             Backend::Local(session) => session.add_roots(refs),
+            Backend::Daemon(pool) => pool.request(protocol::ADD_ROOTS, &refs),
         }
     }
 
@@ -408,6 +437,31 @@ impl Store {
     pub fn gc(&self, options: &gc::Options) -> Result<gc::Report> {
         match &self.backend {
             Backend::Local(session) => session.gc(options),
+            Backend::Daemon(pool) => pool.request(protocol::GC, options),
+        }
+    }
+
+    /// The store's root sets (see [`server::Server::root_sets`]); through
+    /// the daemon, only for its own user and root.
+    pub fn root_sets(&self) -> Result<Vec<server::RootSet>> {
+        match &self.backend {
+            Backend::Local(session) => session.server().root_sets(),
+            Backend::Daemon(pool) => pool.request(protocol::ROOT_SETS, &()),
+        }
+    }
+
+    /// Remove the root set `id` of user `uid` (see
+    /// [`server::Server::drop_root_set`]); returns whether it was there.
+    pub fn drop_root_set(&self, uid: u32, id: &str) -> Result<bool> {
+        match &self.backend {
+            Backend::Local(session) => session.server().drop_root_set(uid, id),
+            Backend::Daemon(pool) => pool.request(
+                protocol::DROP_ROOT_SET,
+                &protocol::SetName {
+                    uid,
+                    id: id.to_owned(),
+                },
+            ),
         }
     }
 }
@@ -424,6 +478,7 @@ pub struct Batch<'a> {
 
 enum BatchInner<'a> {
     Local(server::Batch<'a>),
+    Daemon(crate::daemon::client::Batch<'a>),
 }
 
 impl Batch<'_> {
@@ -432,6 +487,7 @@ impl Batch<'_> {
     pub fn commit(self) -> Result<(Vec<Content>, Committed)> {
         match self.inner {
             BatchInner::Local(batch) => batch.commit(),
+            BatchInner::Daemon(batch) => batch.commit(),
         }
     }
 }
@@ -442,6 +498,9 @@ impl BlobSink for Batch<'_> {
             BatchInner::Local(batch) => {
                 let (_, written) = batch.add_blob(content)?;
                 ensure!(written == size, "a blob of {size} bytes had {written}");
+            }
+            BatchInner::Daemon(batch) => {
+                batch.add_blob(size, content)?;
             }
         }
         let id = BlobId { blob: self.count };

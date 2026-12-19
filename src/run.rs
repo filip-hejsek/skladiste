@@ -213,6 +213,7 @@ struct Snapshot {
 impl Snapshot {
     fn new(state: &State, image: BorrowedFd) -> Result<Snapshot> {
         let tmp = state.tmp_dir()?;
+        btrfs::ensure_same_filesystem(image, "the image", tmp.as_fd(), "the state directory")?;
         let name = format!("{SNAPSHOT_PREFIX}{}", state.unique_name());
         btrfs::snapshot_at(image, tmp.as_fd(), OsStr::new(&name))
             .context("taking a snapshot of the image")?;

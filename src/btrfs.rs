@@ -126,6 +126,46 @@ fn remove_contents(dir: &OwnedFd) -> Result<()> {
     Ok(())
 }
 
+/// `struct btrfs_ioctl_fs_info_args`: only the start is read.
+#[repr(C)]
+struct FsInfoArgs {
+    max_id: u64,
+    num_devices: u64,
+    fsid: [u8; 16],
+    rest: [u8; 1024 - 32],
+}
+
+const FS_INFO: rustix::ioctl::Opcode = opcode::read::<FsInfoArgs>(BTRFS_IOCTL_MAGIC, 31);
+
+/// The id (UUID) of the btrfs filesystem that `fd` is on: the same for all
+/// its subvolumes, unlike `statfs`'s `f_fsid`. Fails if it isn't btrfs.
+pub fn filesystem_id(fd: BorrowedFd) -> Result<[u8; 16]> {
+    // SAFETY: FsInfoArgs matches the size of the kernel's struct
+    // btrfs_ioctl_fs_info_args, which it fills in; every bit pattern is valid.
+    let res = unsafe { ioctl(fd, rustix::ioctl::Getter::<FS_INFO, FsInfoArgs>::new()) };
+    match res {
+        Ok(args) => Ok(args.fsid),
+        Err(Errno::NOTTY) => bail!("not on a btrfs filesystem"),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Fail unless `a` (`what_a`) and `b` (`what_b`) are on the same btrfs
+/// filesystem, as reflinks and snapshots between them need.
+pub fn ensure_same_filesystem(
+    a: BorrowedFd,
+    what_a: &str,
+    b: BorrowedFd,
+    what_b: &str,
+) -> Result<()> {
+    let id_a = filesystem_id(a).with_context(|| format!("checking {what_a}"))?;
+    let id_b = filesystem_id(b).with_context(|| format!("checking {what_b}"))?;
+    if id_a != id_b {
+        bail!("{what_b} isn't on the btrfs filesystem of {what_a}");
+    }
+    Ok(())
+}
+
 /// An ioctl taking `struct btrfs_ioctl_vol_args` on `dir`.
 fn vol_ioctl<const OPCODE: rustix::ioctl::Opcode>(
     dir: BorrowedFd,

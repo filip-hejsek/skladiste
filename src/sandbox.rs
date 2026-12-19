@@ -62,6 +62,11 @@ pub(crate) struct Policy<'a> {
     /// Limit on the address space in bytes (`RLIMIT_AS`), so a bug or
     /// malicious input can't exhaust the host's memory.
     pub(crate) max_memory: Option<u64>,
+    /// Whether the process may start threads: `clone` with
+    /// `CLONE_THREAD` (no other process, no new namespaces), while
+    /// `clone3`, whose flags seccomp can't see, fails with `ENOSYS`, so
+    /// that libc falls back to `clone`.
+    pub(crate) threads: bool,
 }
 
 /// System calls every worker may make: I/O on its fds, memory management,
@@ -165,8 +170,29 @@ fn seccomp(policy: &Policy) -> Result<()> {
             })
             .collect()
     };
-    // Debug builds check that an fd is open before closing it.
-    rules.insert(libc::SYS_fcntl, arg1_in(&[libc::F_GETFD as u64])?);
+    // Debug builds check that an fd is open before closing it; rustix
+    // checks a directory's flags before reading it.
+    let fcntls = [libc::F_GETFD as u64, libc::F_GETFL as u64];
+    rules.insert(libc::SYS_fcntl, arg1_in(&fcntls)?);
+    if policy.threads {
+        let flag = libc::CLONE_THREAD as u64;
+        let cond = SeccompCondition::new(
+            0,
+            SeccompCmpArgLen::Qword,
+            SeccompCmpOp::MaskedEq(flag),
+            flag,
+        )?;
+        rules.insert(libc::SYS_clone, vec![SeccompRule::new(vec![cond])?]);
+        let thread_calls = [
+            libc::SYS_clone3,
+            libc::SYS_set_robust_list,
+            libc::SYS_rseq,
+            libc::SYS_rt_sigaction,
+        ];
+        for nr in thread_calls {
+            rules.insert(nr, Vec::new());
+        }
+    }
     if !policy.ioctls.is_empty() {
         rules.insert(libc::SYS_ioctl, arg1_in(policy.ioctls)?);
     }
@@ -180,6 +206,18 @@ fn seccomp(policy: &Policy) -> Result<()> {
         arch,
     )?;
     let program: BpfProgram = filter.try_into()?;
+    if policy.threads {
+        // Of several filters, the most severe action wins: `clone3` fails.
+        // Applied first, as the allowlist doesn't allow `seccomp`.
+        let filter = SeccompFilter::new(
+            [(libc::SYS_clone3, Vec::new())].into(),
+            SeccompAction::Allow,
+            SeccompAction::Errno(libc::ENOSYS as u32),
+            arch,
+        )?;
+        let program: BpfProgram = filter.try_into()?;
+        seccompiler::apply_filter(&program)?;
+    }
     seccompiler::apply_filter(&program)?;
     Ok(())
 }

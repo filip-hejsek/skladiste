@@ -54,11 +54,27 @@ skl() { cargo run -q --release -- "$@"; }
 mirror=$TEST_MIRROR_TLS  # or $TEST_MIRROR
 skl init && skl arch keyring init  # once
 skl arch repo add core "$mirror" && skl arch repo add extra "$mirror"  # once
-# 42 packages with dependencies, downloaded into the store's downloads/.
+# 42 packages with dependencies, downloaded into the state's downloads/.
 skl arch build --sync --fetch --repo core --repo extra -o $dir/img filesystem bash coreutils
 unshare -r chroot $dir/img /usr/bin/bash -c 'ls /'  # needs user namespaces
 rm -rf $dir/img
 ```
+
+Changes to the store, the client's state or the daemon also need the
+same check through a daemon (`tests/daemon.rs` runs one too):
+
+```sh
+unset SKL_STORE  # a local store and a daemon together are an error
+skl --store $dir/dstore daemon init
+skl --store $dir/dstore daemon serve --listen $dir/sock --idle-timeout 5 &
+skl() { cargo run -q --release -- --daemon $dir/sock --state $dir/dstate "$@"; }
+skl init && skl arch keyring init  # then as above
+```
+
+The daemon confines itself with seccomp; a system call it doesn't
+allow kills it with `SIGSYS`. To find the calls it makes, build with
+`--features insecure` and run it with `--insecure-no-seccomp` under
+`strace -f`.
 
 `scripts/test-mirror.sh stop` stops nginx. Each port
 (`SKL_TEST_PORT`) has its own; the default one's access log is

@@ -212,6 +212,84 @@ are in BUGS.md.
   47 objects): 29 ms (20 ms before root sets, when it didn't check that
   each reachable blob exists).
 
+## Daemon
+
+A store shared by a machine's users has a daemon as its only writer
+(planning/SHARED-STORE.md has the design and what is left of it).
+
+- `skl daemon serve` (`src/daemon.rs`) serves a store's `Server`, which
+  it opens exclusively, so the GC runs in it while sessions go on. Each
+  connection is a session of the user `SO_PEERCRED` gives, in a thread of
+  its own; a root set is the user's and the id the client sends (its
+  state's), so a user can only touch their own sets. It refuses to run
+  as root (it would make root-owned files in the store), and has no
+  capabilities. The socket comes from systemd (`LISTEN_FDS`, socket
+  activation) or is bound at `--listen` (mode 0666; a stale socket is
+  replaced). With `--idle-timeout` it exits once no client has been
+  connected for that long. `skl daemon init|migrate` set up and migrate
+  its store, which a migration needs to itself (the daemon stopped).
+- After opening the store and the socket, the daemon confines itself:
+  Landlock allows only the store (reading, writing, creating and
+  removing files and directories, linking between them), seccomp an
+  allowlist found with `strace -f` while a client built the 42-package
+  image through it and collected garbage. Threads need `clone`, allowed
+  only with `CLONE_THREAD`; `clone3`, whose flags are behind a pointer,
+  fails with `ENOSYS` (a second filter, applied first since the
+  allowlist doesn't allow `seccomp`), so glibc falls back to `clone`.
+- systemd units in `dist/systemd/`: `skl.socket` (`/run/skl/socket`, mode
+  0666) and `skl.service` (user `skl` from `skl.sysusers`,
+  `StateDirectory=skl` with mode 0711 for `/var/lib/skl`, `skl daemon
+  init` before starting, exits after a minute without clients, systemd's
+  hardening on top of skl's own: `systemd-analyze security` rates it
+  2.1).
+- The wire protocol (`src/daemon/protocol.rs`) has the workers' frames
+  (tag, length, payload). The client says hello with the protocol
+  versions it speaks (a range of stable ones and a development version,
+  `src/daemon/dev-version`); the daemon picks the same development
+  version, else the newest common stable one, and answers with the
+  version, the store's id and the store's directory fd (`SCM_RIGHTS`), or
+  an error naming both sides' versions. Blobs are `BEGIN` and `CHUNK`s
+  without an answer; `COMMIT` answers with their contents; `ABORT` drops
+  a batch, also within a blob (the client's content failed). An error in
+  a batch is answered at its `COMMIT`, so the daemon never writes while
+  the client may be blocked writing blobs. Other requests (objects,
+  pins, roots, GC, root sets) are answered with JSON or an error, after
+  which the connection goes on; an unknown or malformed message closes
+  it. Payloads are read as they come, not allocated by the length a
+  client claims.
+- The client's side (`src/daemon/client.rs`) keeps a pool of
+  connections, each a session, until its `Store` is dropped, so what one
+  thread added stays pinned while another adds its root. A batch takes a
+  connection of its own, so parallel imports stream side by side; a
+  connection whose request failed other than by an error answer is
+  closed.
+- Choosing the store: `--store DIR` (`SKL_STORE`) is a local store,
+  otherwise the daemon at `--daemon SOCKET` (`SKL_DAEMON`), by default
+  `/run/skl/socket`; both given is an error. The state is `state/` in a
+  local store, and with a daemon `$XDG_STATE_HOME/skl/VERSION` (or
+  `~/.local/state/skl/VERSION`) for the version of the state format, so a
+  development build gets a state directory and root set of its own.
+  `--state` (`SKL_STATE`) overrides either. Rejected for now: a
+  configuration file, which skl doesn't have yet.
+- `skl roots list|drop` list a store's root sets (uid, id, time of the
+  last change or replacement, number of roots) and drop one, for state
+  directories and users that are gone; through the daemon, only for root
+  and the daemon's user. Any user may start a GC: it removes only what
+  nobody roots.
+- Builds check that the image will be on the store's btrfs filesystem,
+  and `skl run` that the state's `tmp/` is on the image's, by the
+  filesystem's id (`BTRFS_IOC_FS_INFO`; `statfs`'s `f_fsid` differs per
+  subvolume), before anything is created.
+- Importing the 85 packages of the test snapshot into an empty store
+  (`scripts/import-bench.sh`, 8 CPUs, 10 runs) took 1.71-2.28 s (mean
+  2.06 s) through the daemon (`--daemon`) and 1.53-2.35 s (mean 1.96 s)
+  into a local store: the second copy of each blob through a socket is
+  within the noise.
+- `tests/daemon.rs` runs the daemon binary, confined, and uses it through
+  the library: shared blobs, errors, batches that fail or are dropped,
+  importing and installing, the GC with two clients, root sets, protocol
+  versions and the idle exit.
+
 ## Crashes
 
 - After a crash (power loss, a kernel panic), every name in the store
@@ -1051,7 +1129,8 @@ build on it. The steps of `image::build` (Images) aren't part of it.
   socket and signal scopes; only the given directory fds are allowed),
   then a seccomp allowlist that kills the process on any other system
   call. Allowlisting also rejects x32 system calls. `fcntl` is allowed
-  only with `F_GETFD`, which debug builds use when closing fds; `ioctl`
+  only with `F_GETFD`, which debug builds use when closing fds, and
+  `F_GETFL`, which rustix uses before reading a directory; `ioctl`
   only with listed request numbers. Before confining, a worker calls
   `tzset()`: glibc's `strftime` (Sequoia's error messages) otherwise
   opens `/etc/localtime` on first use, and seccomp kills the worker.
