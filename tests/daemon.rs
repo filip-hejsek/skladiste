@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use sha2::Digest;
 use skladiste::arch;
 use skladiste::install;
 use skladiste::manifest::Hash;
@@ -179,6 +180,12 @@ fn serves_a_store() {
     // Clients read the store directly.
     let blob = File::from(store.open_blob(&x.hash).unwrap());
     assert_eq!(std::io::read_to_string(blob).unwrap(), "x");
+
+    // Downloads are found by their SHA-256, by any client.
+    let sha256: [u8; 32] = sha2::Sha256::digest(b"archive").into();
+    assert_eq!(other.find_download(&sha256).unwrap(), None);
+    let archive = store.add_download(&mut &b"archive"[..], 7).unwrap().hash;
+    assert_eq!(other.find_download(&sha256).unwrap(), Some(archive));
 
     // Errors are answered, and the connection goes on.
     let missing = hash_reader(&b"missing"[..]).unwrap();

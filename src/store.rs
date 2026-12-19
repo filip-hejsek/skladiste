@@ -355,11 +355,21 @@ impl Store {
     /// added concurrently, one of them adds it and the others report it as
     /// already present.
     pub fn add_blob(&self, content: &mut dyn Read, size: u64) -> Result<Added> {
+        self.add_blob_indexed(content, size, false)
+    }
+
+    /// [`Store::add_blob`] for a download: the blob can also be found by
+    /// its SHA-256 ([`Store::find_download`]), by any client of the store.
+    pub fn add_download(&self, content: &mut dyn Read, size: u64) -> Result<Added> {
+        self.add_blob_indexed(content, size, true)
+    }
+
+    fn add_blob_indexed(&self, content: &mut dyn Read, size: u64, sha256: bool) -> Result<Added> {
         match &self.backend {
-            Backend::Local(session) => session.add_blob(content, Some(size)),
+            Backend::Local(session) => session.add_blob(content, Some(size), sha256),
             Backend::Daemon(_) => {
                 let mut batch = self.batch()?;
-                batch.add_blob(size, content)?;
+                batch.add(size, content, sha256)?;
                 let (blobs, committed) = batch.commit()?;
                 let Content { hash, size } = blobs[0];
                 Ok(Added {
@@ -410,6 +420,18 @@ impl Store {
     pub fn add_build_spec(&self, spec: &BuildSpec) -> Result<Hash> {
         let (refs, body) = spec.to_object()?;
         self.add_object(refs.as_slice(), &body)
+    }
+
+    /// The blob whose SHA-256 is `sha256`, if one was added as a download
+    /// ([`Store::add_download`]) and is still in the store. It is kept until
+    /// this handle is dropped.
+    pub fn find_download(&self, sha256: &[u8; 32]) -> Result<Option<Hash>> {
+        match &self.backend {
+            Backend::Local(session) => session.find_sha256(sha256),
+            Backend::Daemon(pool) => {
+                pool.request(protocol::FIND_SHA256, &crate::manifest::hex_encode(sha256))
+            }
+        }
     }
 
     /// Keep `refs`, and what they refer to, until this handle is dropped;
@@ -492,20 +514,27 @@ impl Batch<'_> {
     }
 }
 
-impl BlobSink for Batch<'_> {
-    fn add_blob(&mut self, size: u64, content: &mut dyn Read) -> Result<BlobId> {
+impl Batch<'_> {
+    /// Add a blob of `size` bytes; with `sha256`, indexed by its SHA-256.
+    fn add(&mut self, size: u64, content: &mut dyn Read, sha256: bool) -> Result<BlobId> {
         match &mut self.inner {
             BatchInner::Local(batch) => {
-                let (_, written) = batch.add_blob(content)?;
+                let (_, written) = batch.add_blob(content, sha256)?;
                 ensure!(written == size, "a blob of {size} bytes had {written}");
             }
             BatchInner::Daemon(batch) => {
-                batch.add_blob(size, content)?;
+                batch.add_blob(size, content, sha256)?;
             }
         }
         let id = BlobId { blob: self.count };
         self.count += 1;
         Ok(id)
+    }
+}
+
+impl BlobSink for Batch<'_> {
+    fn add_blob(&mut self, size: u64, content: &mut dyn Read) -> Result<BlobId> {
+        self.add(size, content, false)
     }
 }
 

@@ -581,17 +581,17 @@ mod tests {
         Store::init_path(path).unwrap();
         let server = Arc::new(Server::open_path(path, true).unwrap());
         let a = server.session(1, None).unwrap();
-        let before = a.add_blob(&mut &b"before"[..], None).unwrap().hash;
+        let before = a.add_blob(&mut &b"before"[..], None, false).unwrap().hash;
         // What the GC takes at its start, then what is logged.
         let temporary = server.start_marking();
         assert_eq!(temporary, [Ref::Blob(before)]);
-        let during = a.add_blob(&mut &b"during"[..], None).unwrap().hash;
-        a.add_blob(&mut &b"before"[..], None).unwrap();
+        let during = a.add_blob(&mut &b"during"[..], None, false).unwrap().hash;
+        a.add_blob(&mut &b"before"[..], None, false).unwrap();
         let log = server.lock_pins().take_log();
         assert_eq!(log, [Ref::Blob(during)]);
         // Logging stopped.
         let b = server.session(1, None).unwrap();
-        b.add_blob(&mut &b"after"[..], None).unwrap();
+        b.add_blob(&mut &b"after"[..], None, false).unwrap();
         assert!(server.lock_pins().take_log().is_empty());
     }
 

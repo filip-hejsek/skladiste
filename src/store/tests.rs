@@ -290,8 +290,8 @@ fn root_sets() {
     let uid = 1000;
     let a = server.session(uid, Some("abc")).unwrap();
     let b = server.session(uid, Some("def")).unwrap();
-    let x = a.add_blob(&mut &b"x"[..], None).unwrap().hash;
-    let y = a.add_blob(&mut &b"y"[..], None).unwrap().hash;
+    let x = a.add_blob(&mut &b"x"[..], None, false).unwrap().hash;
+    let y = a.add_blob(&mut &b"y"[..], None, false).unwrap().hash;
     let missing = hash_reader(&b"missing"[..]).unwrap();
     // Roots must be in the store.
     assert!(a.add_roots(&[Ref::Blob(missing)]).is_err());
@@ -352,4 +352,61 @@ fn exclusive_lock() {
     assert!(e.root_cause().downcast_ref::<InUse>().is_some());
     drop(exclusive);
     Server::open_path(path, true).unwrap();
+}
+
+#[test]
+fn downloads_are_found_by_sha256() {
+    use sha2::Digest;
+    let dir = tempfile::tempdir().unwrap();
+    Server::init_path(dir.path()).unwrap();
+    let server = Arc::new(Server::open_path(dir.path(), true).unwrap());
+    let a = server.session(1, None).unwrap();
+    let sha256 = |data: &[u8]| -> [u8; 32] { sha2::Sha256::digest(data).into() };
+    // Only blobs added as downloads are found.
+    let plain = a.add_blob(&mut &b"plain"[..], None, false).unwrap().hash;
+    assert_eq!(a.find_sha256(&sha256(b"plain")).unwrap(), None);
+    let pkg = a.add_blob(&mut &b"package"[..], None, true).unwrap().hash;
+    assert_eq!(a.find_sha256(&sha256(b"package")).unwrap(), Some(pkg));
+    // A blob there already gets its entry too, also from a batch.
+    a.add_blob(&mut &b"plain"[..], None, true).unwrap();
+    assert_eq!(a.find_sha256(&sha256(b"plain")).unwrap(), Some(plain));
+    let mut batch = a.batch();
+    batch.add_blob(&mut &b"batched"[..], true).unwrap();
+    assert_eq!(a.find_sha256(&sha256(b"batched")).unwrap(), None);
+    let (blobs, _) = batch.commit().unwrap();
+    assert_eq!(
+        a.find_sha256(&sha256(b"batched")).unwrap(),
+        Some(blobs[0].hash)
+    );
+    // Another session finds it, and it stays as long as that session.
+    let b = server.session(1, None).unwrap();
+    assert_eq!(b.find_sha256(&sha256(b"package")).unwrap(), Some(pkg));
+    drop(a);
+    let gc = server.session(1, Some("x")).unwrap();
+    let options = gc::Options {
+        roots: Some(vec![]),
+        dry_run: false,
+    };
+    // Entries are weak: they go with their blobs.
+    let report = gc.gc(&options).unwrap();
+    assert_eq!((report.blobs.removed, report.sha256), (2, 2));
+    assert_eq!(gc.find_sha256(&sha256(b"package")).unwrap(), Some(pkg));
+    drop(b);
+    drop(gc);
+    let gc = server.session(1, Some("x")).unwrap();
+    let report = gc.gc(&options).unwrap();
+    assert_eq!((report.blobs.removed, report.sha256), (1, 1));
+    assert_eq!(gc.find_sha256(&sha256(b"package")).unwrap(), None);
+    // An entry cut short names nothing, and is written again.
+    let entry = dir.path().join("sha256");
+    assert_eq!(std::fs::read_dir(&entry).unwrap().count(), 0);
+    let pkg = gc.add_blob(&mut &b"package"[..], None, true).unwrap().hash;
+    let hex = crate::manifest::hex_encode(&sha256(b"package"));
+    let file = entry.join(&hex[..2]).join(&hex[2..]);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), format!("{pkg}\n"));
+    std::fs::remove_file(&file).unwrap();
+    std::fs::write(&file, "").unwrap();
+    assert_eq!(gc.find_sha256(&sha256(b"package")).unwrap(), None);
+    gc.add_blob(&mut &b"package"[..], None, true).unwrap();
+    assert_eq!(gc.find_sha256(&sha256(b"package")).unwrap(), Some(pkg));
 }

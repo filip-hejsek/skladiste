@@ -54,13 +54,13 @@ are in BUGS.md.
   PACKAGES.md: a header of references and a canonical JSON body), both
   read-only (mode 0444) in directories of mode 0711, so a hash is enough
   to open one but nobody else can list them; `roots/<uid>/<set>/` for the
-  root sets (Garbage collection), `sha256/` for the download index
-  (SHARED-STORE.md; nothing writes it yet), `tmp/` for files being
+  root sets (Garbage collection), `sha256/ab/cdef…` for the download
+  index (Downloads), `tmp/` for files being
   written (the last three 0700). What maps names to content is the
   client's: a state directory (`src/state.rs`) with
   `packages/<repo>/<key>` for each repo's index of imported packages,
   `synthetic/<spec>` for package code's results, `downloads/<repo>/` for
-  downloaded packages, `repos/<repo>/` for repos (see Repos),
+  the blobs of downloaded packages, `repos/<repo>/` for repos (see Repos),
   `keyrings/@FORMAT` for a format's keyring (see Package signatures) and
   `tmp/`. A local store's state is `state/` in its directory unless
   `--state` (`SKL_STATE`) says otherwise.
@@ -449,8 +449,8 @@ A store shared by a machine's users has a daemon as its only writer
   protect nothing. A package named twice is taken once.
 - `build` uses the network only when asked: `--sync` syncs the `--repo`
   repos first (as `skl arch sync` with those repos), `--fetch` downloads
-  packages that aren't among the state's downloads; without it, a missing
-  package is an error.
+  packages that aren't among the state's downloads or in the store's
+  download index; without it, a missing package is an error.
 - Package files and URLs are imported in a step of their own (`skl arch
   import FILE|URL...`) into the pseudo-repo `@local`, which a build uses
   like any other repo (`--repo @local`, `@local/NAME`). So `build`'s
@@ -470,9 +470,9 @@ A store shared by a machine's users has a daemon as its only writer
   removes their index entries (all versions for a bare name; the
   version is compared as a string, as listed) and fails without
   removing anything if one matches none. The kept downloads of URL
-  imports go with them, found by hashing the archives in
-  `downloads/@arch/@local/` (their names don't say which entry they
-  belong to), so importing the URL again downloads it again; they are
+  imports go with them, those whose blob is a removed entry's archive
+  (the index's key is the archive's hash; their names don't say which
+  entry they belong to), so importing the URL again downloads it again; they are
   removed before the index entries, so an interrupted removal can be
   repeated. Contents stay until `skl gc`. Rejected: removing by
   pacman's `NAME-VERSION` (ambiguous, names contain `-`).
@@ -797,15 +797,32 @@ A store shared by a machine's users has a daemon as its only writer
   bubblewrap for one input sent once).
 - The worker sends the response's `Last-Modified` and `ETag` headers
   with the start of each file.
-- Downloads are kept in the state's `downloads/<repo>/` by file name
-  (the URL's last path segment; Arch file names include the version; the
-  same name can have different content in different repos), written to
-  an unnamed file in `tmp/` and linked into place only after the
-  signature verified (removing any file there first), so a file there
-  is complete; the signature is saved after the
-  archive. Present files are used without downloading, and verified
-  again. A file that fails verification there is an error, not
-  downloaded again.
+- Downloads are written to an unnamed file in the state's `tmp/`, and
+  only once the signature verified added to the store as a blob, indexed
+  by its SHA-256 (`Store::add_download`), and labeled in the state's
+  `downloads/<repo>/` by file name (the URL's last path segment; Arch file
+  names include the version; the same name can have different content in
+  different repos), replacing a label there; the signature, also a blob,
+  is labeled after the archive. Labeled downloads are used without
+  downloading, and verified again. One that fails verification is an
+  error, not downloaded again.
+- The download index (SHARED-STORE.md): the store keeps `sha256/ab/cdef…`
+  holding the BLAKE3 hash of each blob added as a download, its SHA-256
+  computed by the store's server along with BLAKE3, so no client's claim
+  is taken. A build looks up each package that isn't among its own
+  downloads by the `%SHA256SUM%` of its repo's database
+  (`Store::find_download`), labels what it finds as its download (with
+  the database's signature), and verifies it with its own keyring like
+  any kept download; so a client of a shared store doesn't download what
+  another already has. Entries are weak: the GC drops those whose blob it
+  removes, before the blob, so a download is kept only by a label. An
+  entry is written from an unnamed file but not synced: a crash can
+  leave it empty, which names nothing and is written again, and its name
+  can't outlast its blob's, made before it. Building the 42 packages
+  with a second state directory of the same daemon's store found all of
+  them there, in 2.6 s, where the first, downloading them from the local
+  test mirror, took 3.2 s. Downloads in the store are the archive's only
+  copy: before, a local store kept them as files of their own.
 - Worker error messages are shown with control characters escaped, as
   they can contain text from servers or archives.
 

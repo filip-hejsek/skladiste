@@ -198,7 +198,8 @@ labels when they migrate their state. Open until needed.
    `flock` against other processes, whose sessions it can't see.
 2. The daemon, its protocol and the systemd units; the client's choice
    between a local store and the daemon. Done (Daemon in DECISIONS.md).
-3. The shared download index.
+3. The shared download index. Done (Downloads in DECISIONS.md): kept
+   downloads are blobs, labeled in the client's state.
 4. Make the store format, the daemon's files and the protocol stable
    (version 1 of each).
 

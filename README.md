@@ -132,6 +132,8 @@ The store holds content, named by its hash:
   its manifest.
 - `roots/<uid>/<set>/` — what each state directory's labels name, which
   garbage collection keeps (`skl roots list`)
+- `sha256/ab/cdef…` — downloaded package archives by their SHA-256, so
+  that a package another client downloaded is found in the store
 - `tmp/` — staging area for new files
 
 What names content is kept by each client in its state directory
@@ -143,7 +145,8 @@ or `--state`), with its own format version:
   files or URLs are in the repo `@arch/@local`
 - `synthetic/<spec>` — the id of the package that holds what install
   scripts and hooks changed in a build of the packages of a build spec
-- `downloads/<repo>/` — downloaded packages and their signatures
+- `downloads/<repo>/` — downloaded packages and their signatures (their
+  blobs' ids)
 - `keyrings/@FORMAT` — the id of the record of a format's keyring (for
   Arch: an object referring to the keyring files and the
   `archlinux-keyring` package they are from)

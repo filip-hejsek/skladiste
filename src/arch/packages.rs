@@ -6,7 +6,10 @@
 //! Each import runs in its own worker (so a compromised worker can't
 //! change another package's manifest), after the archive's signature was
 //! verified. Downloads are verified before they are kept in the store,
-//! and verified again whenever a later run uses them.
+//! and verified again whenever a later run uses them. They are added to
+//! the store's download index, so that a package from a repo is taken
+//! from there, by the SHA-256 its database gives, when another client of
+//! the store downloaded it already.
 
 use std::cmp::Reverse;
 use std::fs::File;
@@ -24,9 +27,9 @@ use crate::arch::{self, ArchSection, version};
 use crate::download::{Request, Sink, fetch_and_run};
 use crate::http::Url;
 use crate::jobs::par_map;
-use crate::manifest::{Hash, Package, hex_encode};
+use crate::manifest::{Hash, Package, hex_decode, hex_encode};
 use crate::resolve::{self, Candidate, Target};
-use crate::state::{State, TmpFile};
+use crate::state::State;
 use crate::store::{Store, hash_reader};
 use crate::worker::{ImportStats, Workers};
 
@@ -49,6 +52,13 @@ pub enum Event<'a> {
     /// A package was downloaded, verified and kept in the store as `name`
     /// in `repo`'s downloads.
     Downloaded {
+        repo: &'a str,
+        name: &'a str,
+        size: u64,
+    },
+    /// A package that another client of the store downloaded was found by
+    /// its SHA-256, and kept as `name` in `repo`'s downloads.
+    Found {
         repo: &'a str,
         name: &'a str,
         size: u64,
@@ -91,8 +101,8 @@ enum LocalArchive<'a> {
 }
 
 /// The size of a kept download, if it is there.
-fn kept_size(state: &State, repo: &str, name: &str) -> Result<Option<u64>> {
-    let file = state.open_download(repo, name)?;
+fn kept_size(ctx: &Context, repo: &str, name: &str) -> Result<Option<u64>> {
+    let file = ctx.state.open_download(ctx.store, repo, name)?;
     Ok(file.map(|f| f.metadata().map_or(0, |m| m.len())))
 }
 
@@ -116,8 +126,8 @@ pub fn import_local(ctx: &Context, packages: Vec<LocalPackage>) -> Result<()> {
         let name = url.file_name();
         // Only verified downloads are kept, the archive first, so an
         // archive whose signature is there was complete.
-        let sig = kept_size(ctx.state, LOCAL, &format!("{name}.sig"))?;
-        match (sig, kept_size(ctx.state, LOCAL, name)?) {
+        let sig = kept_size(ctx, LOCAL, &format!("{name}.sig"))?;
+        match (sig, kept_size(ctx, LOCAL, name)?) {
             (Some(_), Some(size)) => ready.push((size, LocalArchive::Kept(url))),
             _ => missing.push(url),
         }
@@ -301,8 +311,8 @@ pub struct Removed {
 
 /// Remove the packages that `selectors` match from `@local`, failing
 /// without removing anything if one matches none. The downloads kept
-/// for them (by `skl arch import URL`) are removed too, found by hashing
-/// the archives in `downloads/@arch/@local/`, so importing the URL again
+/// for them (by `skl arch import URL`) are removed too, those whose blob
+/// is the archive of a removed entry, so importing the URL again
 /// downloads it again. Their contents stay in the store until it is
 /// garbage collected (and longer if something else refers to them).
 pub fn remove_local(store: &Store, state: &State, selectors: &[Selector]) -> Result<Removed> {
@@ -328,10 +338,10 @@ pub fn remove_local(store: &Store, state: &State, selectors: &[Selector]) -> Res
         if name.ends_with(".sig") {
             continue;
         }
-        let Some(file) = state.open_download(LOCAL, &name)? else {
+        // The archive's blob is named by its hash, as the index's key.
+        let Some(hash) = state.download(LOCAL, &name)? else {
             continue;
         };
-        let hash = hash_reader(file).with_context(|| format!("reading {LOCAL}/{name}"))?;
         if !entries.iter().any(|e| e.archive == hash) {
             continue;
         }
@@ -459,10 +469,12 @@ pub fn all_local(chosen: &[Chosen]) -> Option<Vec<Hash>> {
 }
 
 /// The id of each of `chosen`, in the same order. Packages from
-/// repo snapshots are verified, and imported where needed. Those that the
-/// store has no download for are downloaded meanwhile, if `fetch` allows,
-/// largest first by the size in the repo's database. Of the archives that
-/// are there, the largest are imported first, as they take longest.
+/// repo snapshots are verified, and imported where needed. Those that
+/// weren't downloaded are taken from the store's download index if
+/// another client downloaded them, and are otherwise downloaded
+/// meanwhile, if `fetch` allows, largest first by the size in the repo's
+/// database. Of the archives that are there, the largest are imported
+/// first, as they take longest.
 pub fn get_packages(ctx: &Context, chosen: &[Chosen], fetch: bool) -> Result<Vec<Hash>> {
     let mut packages: Vec<Option<Hash>> = Vec::new();
     let mut kept = Vec::new();
@@ -478,7 +490,11 @@ pub fn get_packages(ctx: &Context, chosen: &[Chosen], fetch: bool) -> Result<Vec
         packages.push(None);
         pkg.signature()?;
         let (repo, name) = (pkg.repo, &pkg.entry.filename);
-        match kept_size(ctx.state, repo, name)? {
+        let size = match kept_size(ctx, repo, name)? {
+            Some(size) => Some(size),
+            None => find_download(ctx, pkg)?,
+        };
+        match size {
             Some(size) => kept.push((size, i, pkg)),
             None => {
                 ensure!(
@@ -526,6 +542,34 @@ pub fn get_packages(ctx: &Context, chosen: &[Chosen], fetch: bool) -> Result<Vec
         .collect()
 }
 
+/// Find the archive of `pkg` in the store's download index by the SHA-256
+/// its repo's database gives, which another client of the store
+/// downloaded, and keep it as downloaded, with the signature from the
+/// database; returns its size. It is verified as a kept download is.
+fn find_download(ctx: &Context, pkg: &RepoPackage) -> Result<Option<u64>> {
+    let RepoPackage { repo, entry, .. } = pkg;
+    let sha256 = hex_decode(&entry.sha256)
+        .ok()
+        .and_then(|b| <[u8; 32]>::try_from(b).ok())
+        .with_context(|| {
+            format!(
+                "bad SHA-256 {:?} of {repo}/{}",
+                entry.sha256, entry.filename
+            )
+        })?;
+    let (store, state) = (ctx.store, ctx.state);
+    let Some(blob) = store.find_download(&sha256)? else {
+        return Ok(None);
+    };
+    let size = File::from(store.open_blob(&blob)?).metadata()?.len();
+    let name = &entry.filename;
+    state.save_download(store, repo, name, &blob)?;
+    let sig = store.add_bytes(pkg.signature()?)?.hash;
+    state.save_download(store, repo, &format!("{name}.sig"), &sig)?;
+    (ctx.report)(Event::Found { repo, name, size });
+    Ok(Some(size))
+}
+
 /// The id of a package from a repo's snapshot, importing its
 /// archive if needed: `fetched`, which was downloaded and verified just
 /// now, or else the download in the store, whose signature is checked
@@ -539,7 +583,7 @@ fn get_repo_package(ctx: &Context, pkg: &RepoPackage, fetched: Option<File>) -> 
         None => {
             let file = ctx
                 .state
-                .open_download(repo, name)?
+                .open_download(ctx.store, repo, name)?
                 .with_context(|| format!("{repo}/{name} is no longer downloaded"))?;
             ctx.verifier.verify(pkg.signature()?, &file).with_context(|| {
                 format!("verifying {name}, downloaded earlier (delete downloads/{repo}/{name} in the state directory to download it again)")
@@ -640,12 +684,12 @@ impl<R: Read> Read for Tee<'_, R> {
     }
 }
 
-/// Writes a download to an unnamed file in the state, hashing it with
-/// SHA-256. The file is created when the download begins, so downloads
-/// that wait for their turn keep no file open.
+/// Writes a download to an unnamed file in the state's `tmp/`, hashing it
+/// with SHA-256. The file is created when the download begins, so
+/// downloads that wait for their turn keep no file open.
 struct ArchiveSink<'a> {
     state: &'a State,
-    tmp: Option<TmpFile<'a>>,
+    tmp: Option<File>,
     sha256: Sha256,
     size: u64,
 }
@@ -660,7 +704,7 @@ impl<'a> ArchiveSink<'a> {
         }
     }
 
-    fn tmp(&mut self) -> Result<&mut TmpFile<'a>> {
+    fn tmp(&mut self) -> Result<&mut File> {
         if self.tmp.is_none() {
             self.tmp = Some(self.state.tmp_file()?);
         }
@@ -670,7 +714,7 @@ impl<'a> ArchiveSink<'a> {
 
 impl Sink for ArchiveSink<'_> {
     fn write(&mut self, data: &[u8]) -> Result<()> {
-        self.tmp()?.file().write_all(data)?;
+        self.tmp()?.write_all(data)?;
         self.sha256.update(data);
         self.size += data.len() as u64;
         Ok(())
@@ -711,7 +755,7 @@ fn open_kept(ctx: &Context, url: &Url) -> Result<File> {
     let name = url.file_name();
     let sig_name = format!("{name}.sig");
     let open = |name: &str| {
-        let file = ctx.state.open_download(LOCAL, name)?;
+        let file = ctx.state.open_download(ctx.store, LOCAL, name)?;
         file.with_context(|| format!("{LOCAL}/{name} is no longer downloaded"))
     };
     let (sig, file) = (open(&sig_name)?, open(name)?);
@@ -747,16 +791,17 @@ fn keep_download(
     }
     // An empty download has no file yet.
     ctx.verifier
-        .verify(sig, archive.tmp()?.file())
+        .verify(sig, archive.tmp()?)
         .with_context(|| format!("verifying {url}"))?;
-    let file = archive.tmp.take().unwrap().save_download(repo, name)?;
-    let sig_name = format!("{name}.sig");
-    let mut sig_tmp = ctx.state.tmp_file()?;
-    sig_tmp
-        .file()
-        .write_all(sig)
-        .with_context(|| format!("writing {sig_name}"))?;
-    sig_tmp.save_download(repo, &sig_name)?;
+    let mut file = archive.tmp.take().unwrap();
+    file.seek(SeekFrom::Start(0))?;
+    let (store, state) = (ctx.store, ctx.state);
+    let added = store
+        .add_download(&mut file, size)
+        .with_context(|| format!("adding {url} to the store"))?;
+    state.save_download(store, repo, name, &added.hash)?;
+    let sig_blob = store.add_bytes(sig)?.hash;
+    state.save_download(store, repo, &format!("{name}.sig"), &sig_blob)?;
     (ctx.report)(Event::Downloaded { repo, name, size });
     Ok(file)
 }
@@ -844,14 +889,11 @@ mod tests {
             let id = store.add_package(&pkg).unwrap();
             state.index_package(&store, LOCAL, &hash, &id).unwrap();
             if let Some(name) = download {
-                let mut tmp = state.tmp_file().unwrap();
-                tmp.file().write_all(archive.as_bytes()).unwrap();
-                tmp.save_download(LOCAL, name).unwrap();
-                state
-                    .tmp_file()
-                    .unwrap()
-                    .save_download(LOCAL, &format!("{name}.sig"))
-                    .unwrap();
+                let blob = store.add_bytes(archive.as_bytes()).unwrap().hash;
+                state.save_download(&store, LOCAL, name, &blob).unwrap();
+                let sig = store.add_bytes(b"sig").unwrap().hash;
+                let sig_name = format!("{name}.sig");
+                state.save_download(&store, LOCAL, &sig_name, &sig).unwrap();
             }
         };
         add("lib", "1-1", "lib 1", Some("lib-1.pkg"));

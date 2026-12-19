@@ -190,6 +190,12 @@ struct Pins {
     present: HashSet<Ref>,
 }
 
+/// The name of the download index's entry for `sha256`.
+fn sha256_name(sha256: &[u8; 32]) -> String {
+    let hex = crate::manifest::hex_encode(sha256);
+    format!("sha256/{}/{}", &hex[..2], &hex[2..])
+}
+
 /// The name of a blob's or object's file.
 pub(crate) fn ref_name(r: Ref) -> String {
     match r {
@@ -404,6 +410,31 @@ impl Server {
             Ok(()) => Ok(true),
             Err(Errno::EXIST) => Ok(false),
             Err(e) => Err(e).with_context(|| format!("linking {dest}")),
+        }
+    }
+
+    /// Record that the blob `hash`, which is in the store, has the SHA-256
+    /// `sha256` (`sha256/ab/cdef…`), unless that is known. The entry isn't
+    /// synced: a crash may leave it empty, which names nothing (and is
+    /// written again), while its name can't outlast the blob's, made
+    /// before it.
+    fn index_sha256(&self, sha256: &[u8; 32], hash: &Hash) -> Result<()> {
+        let name = sha256_name(sha256);
+        if let Some(data) = self.dir.read_file(&name)? {
+            if dir::parse_id(&name, &data).is_ok() {
+                return Ok(());
+            }
+            dir::remove_file(self.dir.fd(), &name)?;
+        }
+        let (subdir, _) = name.rsplit_once('/').unwrap();
+        dir::mkdir_exist_ok(self.dir.fd(), subdir, 0o700)
+            .with_context(|| format!("creating {subdir}"))?;
+        let mut file = self.dir.unnamed_file(0o600)?;
+        io::Write::write_all(&mut file, format!("{hash}\n").as_bytes())
+            .with_context(|| format!("writing {name}"))?;
+        match self.dir.link(&file, &name) {
+            Ok(()) | Err(Errno::EXIST) => Ok(()),
+            Err(e) => Err(e).with_context(|| format!("linking {name}")),
         }
     }
 
@@ -626,23 +657,46 @@ impl Session {
     }
 
     /// Add a blob with the content `content` yields, which must be `size`
-    /// bytes if given.
-    pub fn add_blob(&self, content: &mut dyn Read, size: Option<u64>) -> Result<Added> {
+    /// bytes if given. With `sha256`, it can be found by its SHA-256 too
+    /// ([`Session::find_sha256`]).
+    pub fn add_blob(
+        &self,
+        content: &mut dyn Read,
+        size: Option<u64>,
+        sha256: bool,
+    ) -> Result<Added> {
         let mut file = self.server.dir.unnamed_file(0o600)?;
-        let mut writer = HashingWriter::new(&mut file, false);
+        let mut writer = HashingWriter::new(&mut file, sha256);
         let written = io::copy(content, &mut writer).context("writing blob")?;
         if let Some(size) = size {
             ensure!(written == size, "a blob of {size} bytes had {written}");
         }
-        let (hash, _) = writer.finish();
+        let (hash, sha256) = writer.finish();
         let r = Ref::Blob(hash);
         let new = !self.pin_present(r)? && self.server.publish(&file, &blob_name(&hash))?;
         self.server.set_present(self.id, r);
+        if let Some(sha256) = sha256 {
+            self.server.index_sha256(&sha256, &hash)?;
+        }
         Ok(Added {
             hash,
             size: written,
             new,
         })
+    }
+
+    /// The blob whose SHA-256 is `sha256`, if one was added with it
+    /// ([`Session::add_blob`]) and is still in the store; it is pinned.
+    pub fn find_sha256(&self, sha256: &[u8; 32]) -> Result<Option<Hash>> {
+        let name = sha256_name(sha256);
+        let Some(data) = self.server.dir.read_file(&name)? else {
+            return Ok(None);
+        };
+        // An entry that a crash cut short names nothing.
+        let Ok(hash) = dir::parse_id(&name, &data) else {
+            return Ok(None);
+        };
+        Ok(self.pin_present(Ref::Blob(hash))?.then_some(hash))
     }
 
     /// Start a [`Batch`] of blobs, which get their names only when it is
@@ -651,6 +705,7 @@ impl Session {
         Batch {
             session: self,
             blobs: Vec::new(),
+            indexed: Vec::new(),
             staged: Vec::new(),
             hashes: HashSet::new(),
         }
@@ -788,6 +843,8 @@ pub struct Batch<'a> {
     session: &'a Session,
     /// The content of each blob added, in order.
     blobs: Vec<Content>,
+    /// The SHA-256 of the blobs added with it.
+    indexed: Vec<([u8; 32], Hash)>,
     /// The name in `tmp/` and the hash and size of each staged blob.
     staged: Vec<(String, Hash, u64)>,
     /// The hashes of the staged blobs.
@@ -797,14 +854,19 @@ pub struct Batch<'a> {
 impl Batch<'_> {
     /// Stream `content` into the batch, returning its hash and size.
     /// Content that is in the store or in the batch already is dropped.
-    pub fn add_blob(&mut self, content: &mut dyn Read) -> Result<(Hash, u64)> {
+    /// With `sha256`, the blob can be found by its SHA-256 once committed
+    /// (see [`Session::find_sha256`]).
+    pub fn add_blob(&mut self, content: &mut dyn Read, sha256: bool) -> Result<(Hash, u64)> {
         let session = self.session;
         let dir = &session.server.dir;
         let mut file = dir.unnamed_file(0o600)?;
-        let mut writer = HashingWriter::new(&mut file, false);
+        let mut writer = HashingWriter::new(&mut file, sha256);
         let size = io::copy(content, &mut writer).context("writing blob")?;
-        let (hash, _) = writer.finish();
+        let (hash, sha256) = writer.finish();
         self.blobs.push(Content { hash, size });
+        if let Some(sha256) = sha256 {
+            self.indexed.push((sha256, hash));
+        }
         if self.hashes.contains(&hash) || session.pin_present(Ref::Blob(hash))? {
             return Ok((hash, size));
         }
@@ -823,12 +885,11 @@ impl Batch<'_> {
     pub fn commit(mut self) -> Result<(Vec<Content>, Committed)> {
         let mut committed = Committed::default();
         let blobs = std::mem::take(&mut self.blobs);
-        if self.staged.is_empty() {
-            return Ok((blobs, committed));
-        }
         let session = self.session;
         let dir = session.server.dir.fd();
-        rustix::fs::syncfs(dir).context("syncing the store's filesystem")?;
+        if !self.staged.is_empty() {
+            rustix::fs::syncfs(dir).context("syncing the store's filesystem")?;
+        }
         // Taken off one at a time, so that on an error the rest are
         // removed when the batch is dropped.
         while let Some((tmp, hash, size)) = self.staged.pop() {
@@ -849,6 +910,10 @@ impl Batch<'_> {
                 committed.bytes += size;
             }
             session.server.set_present(session.id, Ref::Blob(hash));
+        }
+        // After the blobs, so that an entry's blob is there.
+        for (sha256, hash) in std::mem::take(&mut self.indexed) {
+            session.server.index_sha256(&sha256, &hash)?;
         }
         Ok((blobs, committed))
     }

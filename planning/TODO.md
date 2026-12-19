@@ -135,8 +135,8 @@ real one and replace it. What the design needs to cover:
 
 ## Store
 
-- GC (DECISIONS.md, Garbage collection): `downloads/` isn't collected,
-  so archives of packages no longer in any snapshot stay; neither are
+- GC (DECISIONS.md, Garbage collection): download labels aren't
+  removed, so archives of packages no longer in any snapshot stay; neither are
   index entries of packages no build can choose any more. Images
   aren't roots until image records exist, so what `skl run` adds is
   removed.

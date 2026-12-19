@@ -39,9 +39,9 @@ enum ArchCommand {
     ///
     /// Packages are files or http(s) URLs. The signature is read from the
     /// same path or URL with `.sig` appended. Builds can use the imported
-    /// packages with `--repo @local`. Downloads are kept in the store's
-    /// `downloads/@arch/@local/` directory and not downloaded again for the
-    /// same file name. Redirects are not followed.
+    /// packages with `--repo @local`. Downloads are kept in the store, and
+    /// not downloaded again for the same file name. Redirects are not
+    /// followed.
     Import {
         /// Package files or URLs.
         #[arg(required = true, value_name = "FILE|URL")]
@@ -606,6 +606,12 @@ fn report(event: Event) {
     match event {
         Event::Downloaded { repo, name, size } => {
             eprintln!("downloaded {repo}/{name} ({:.1} MiB)", mib(size));
+        }
+        Event::Found { repo, name, size } => {
+            eprintln!(
+                "found {repo}/{name} ({:.1} MiB) in the store, downloaded by another client",
+                mib(size)
+            );
         }
         Event::Imported { package, stats } => eprintln!(
             "imported {} {}: {} files, {} new blobs ({:.1} MiB)",

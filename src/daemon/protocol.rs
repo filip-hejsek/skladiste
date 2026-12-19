@@ -17,7 +17,8 @@
 //! answers [`WELCOME`] ([`Welcome`]), with the store's directory attached
 //! (`SCM_RIGHTS`), or [`ERROR`]. Then the client sends requests:
 //!
-//! - [`BEGIN`] with a blob's size (`u64`), then [`CHUNK`]s of its raw
+//! - [`BEGIN`] with a blob's size (`u64`) and flags (a byte; [`SHA256`]
+//!   indexes the blob by its SHA-256), then [`CHUNK`]s of its raw
 //!   content, exactly that many bytes: a blob of the current batch, which
 //!   gets no answer. [`ABORT`], in a blob or between blobs, drops the
 //!   batch, also without an answer.
@@ -27,6 +28,8 @@
 //!   answered with `null`.
 //! - [`GC`] ([`gc::Options`](crate::store::gc::Options)): answered with
 //!   a [`gc::Report`](crate::store::gc::Report).
+//! - [`FIND_SHA256`] (a SHA-256 in hex): answered with the blob that has
+//!   it, if one was added with [`SHA256`], pinned.
 //! - [`ROOT_SETS`] and [`DROP_ROOT_SET`] ([`SetName`]), for the daemon's
 //!   own user and root only: answered with the root sets and whether the
 //!   set was there.
@@ -62,6 +65,10 @@ pub const ADD_ROOTS: u8 = 0x26;
 pub const GC: u8 = 0x27;
 pub const ROOT_SETS: u8 = 0x28;
 pub const DROP_ROOT_SET: u8 = 0x29;
+pub const FIND_SHA256: u8 = 0x2a;
+
+/// The flag of [`BEGIN`] that indexes a blob by its SHA-256.
+pub const SHA256: u8 = 1;
 
 /// Largest message other than a chunk: an object of the largest size the
 /// store accepts, as JSON, with room to spare.

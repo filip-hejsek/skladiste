@@ -123,8 +123,8 @@ fn systemd_socket() -> Result<Option<OwnedFd>> {
 }
 
 /// System calls the daemon makes besides [`sandbox`]'s base set and
-/// those for threads (found with `strace -f` while a client built an
-/// image through it and collected garbage).
+/// those for threads (found with `strace -f` while clients built an
+/// image through it, from the download index too, and collected garbage).
 const SYSCALLS: &[i64] = &[
     libc::SYS_accept4,
     libc::SYS_poll,
@@ -136,6 +136,7 @@ const SYSCALLS: &[i64] = &[
     libc::SYS_fstat,
     libc::SYS_newfstatat,
     libc::SYS_statx,
+    libc::SYS_lseek,
     libc::SYS_getdents64,
     libc::SYS_linkat,
     libc::SYS_unlinkat,
@@ -297,12 +298,14 @@ fn requests(session: &Session, io: &mut Streams, uid: u32, admin: u32) -> Result
         };
         match tag {
             BEGIN => {
-                ensure!(len == 8, "a BEGIN of {len} bytes");
-                let mut size = [0u8; 8];
-                io.reader.read_exact(&mut size)?;
+                ensure!(len == 9, "a BEGIN of {len} bytes");
+                let mut begin = [0u8; 9];
+                io.reader.read_exact(&mut begin)?;
+                let flags = begin[8];
+                ensure!(flags & !SHA256 == 0, "unknown flags {flags:#x}");
                 let mut blob = Chunks {
                     reader: &mut io.reader,
-                    left: u64::from_le_bytes(size),
+                    left: u64::from_le_bytes(begin[..8].try_into().unwrap()),
                     remaining: 0,
                     end: None,
                 };
@@ -310,7 +313,7 @@ fn requests(session: &Session, io: &mut Streams, uid: u32, admin: u32) -> Result
                     batch = BatchState::Open(session.batch());
                 }
                 if let BatchState::Open(b) = &mut batch
-                    && let Err(e) = b.add_blob(&mut blob)
+                    && let Err(e) = b.add_blob(&mut blob, flags & SHA256 != 0)
                     && blob.end.is_none()
                 {
                     batch = BatchState::Failed(e);
@@ -357,6 +360,15 @@ fn requests(session: &Session, io: &mut Streams, uid: u32, admin: u32) -> Result
             GC => {
                 let options: gc::Options = io.json(len)?;
                 io.reply(session.gc(&options))?;
+            }
+            FIND_SHA256 => {
+                let hex: String = io.json(len)?;
+                let result = crate::manifest::hex_decode(&hex)
+                    .ok()
+                    .and_then(|b| <[u8; 32]>::try_from(b).ok())
+                    .context("not a SHA-256")
+                    .and_then(|sha256| session.find_sha256(&sha256));
+                io.reply(result)?;
             }
             ROOT_SETS => {
                 read_payload(&mut io.reader, len, MAX_ERROR)?;

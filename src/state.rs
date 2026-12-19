@@ -17,8 +17,8 @@
 //!   format's pseudo-repo `@FORMAT/@local`, see [`repo::LOCAL`])
 //! - `synthetic/<spec>` — the id of the synthetic package that running
 //!   package code made for a build spec ([`crate::spec`])
-//! - `downloads/<repo>/<name>` — downloaded package archives (and their
-//!   signatures), by repo and file name
+//! - `downloads/<repo>/<name>` — the blob of each package archive (and
+//!   signature) that was downloaded, by repo and file name
 //! - `repos/<repo>/config.json` — a repo's configuration (see
 //!   [`crate::repo`]); its format is the frontend's
 //! - `repos/<repo>/syncs/<time>` — the id of a record of each version of
@@ -27,8 +27,8 @@
 //! - `keyrings/@FORMAT` — the id of the record of a format's keyring, the
 //!   keys its packages are verified with (an object of the frontend's,
 //!   e.g. [`crate::arch::keyring`]); created when the first is set
-//! - `tmp/` — files being written, and the snapshots of
-//!   [`crate::run::run_captured`]
+//! - `tmp/` — files being written (downloads, before they go to the
+//!   store), and the snapshots of [`crate::run::run_captured`]
 //!
 //! `<repo>` is the repo's id `@FORMAT/NAME` (see [`repo::id`]), so it is
 //! two directory levels, e.g. `repos/@arch/core/`.
@@ -47,7 +47,6 @@
 //! state.
 
 use std::fs::File;
-use std::io::Write;
 use std::num::NonZeroUsize;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::Path;
@@ -574,14 +573,25 @@ impl State {
         Ok(Some(record))
     }
 
-    /// Open `downloads/<repo>/<name>`, if it exists.
-    pub fn open_download(&self, repo: &str, name: &str) -> Result<Option<File>> {
-        let path = download_path(repo, name)?;
-        match self.dir.openat(&path, OFlags::RDONLY, 0) {
-            Ok(fd) => Ok(Some(File::from(fd))),
-            Err(Errno::NOENT) => Ok(None),
-            Err(e) => Err(e).with_context(|| format!("opening {path}")),
+    /// The blob of the download `name` of `repo`, if there is one.
+    pub fn download(&self, repo: &str, name: &str) -> Result<Option<Hash>> {
+        self.dir.read_id(&download_path(repo, name)?)
+    }
+
+    /// Open the download `name` of `repo` from `store`, if there is one.
+    pub fn open_download(&self, store: &Store, repo: &str, name: &str) -> Result<Option<File>> {
+        match self.download(repo, name)? {
+            Some(blob) => Ok(Some(File::from(store.open_blob(&blob)?))),
+            None => Ok(None),
         }
+    }
+
+    /// Record the blob `blob` (in `store`) as the download `name` of
+    /// `repo`, replacing what was there.
+    pub fn save_download(&self, store: &Store, repo: &str, name: &str, blob: &Hash) -> Result<()> {
+        let path = download_path(repo, name)?;
+        self.mkdir_repo("downloads", repo)?;
+        self.write_label(store, &path, blob, &[Ref::Blob(*blob)])
     }
 
     /// The names in `downloads/<repo>/`, sorted.
@@ -597,13 +607,9 @@ impl State {
         dir::remove_file(self.dir.fd(), &download_path(repo, name)?)
     }
 
-    /// Create an unnamed file in `tmp/`, which is freed when closed unless
-    /// it is saved.
-    pub fn tmp_file(&self) -> Result<TmpFile<'_>> {
-        Ok(TmpFile {
-            state: self,
-            file: self.dir.unnamed_file(0o644)?,
-        })
+    /// Create an unnamed file in `tmp/`, which is freed when closed.
+    pub fn tmp_file(&self) -> Result<File> {
+        self.dir.unnamed_file(0o600)
     }
 
     /// Create `<base>/<repo>` and its parent `<base>/@FORMAT` if needed, for
@@ -618,15 +624,15 @@ impl State {
         Ok(())
     }
 
-    /// The labels in the files below `path` (package indexes and keyrings),
-    /// each naming an object.
-    fn label_roots(&self, path: &str, roots: &mut Vec<Ref>) -> Result<()> {
-        for (name, kind) in self.dir.typed_entries(path)? {
+    /// The labels in the files below `path` (package indexes, keyrings and
+    /// downloads), each naming what `kind` makes of its id.
+    fn label_roots(&self, path: &str, kind: fn(Hash) -> Ref, roots: &mut Vec<Ref>) -> Result<()> {
+        for (name, file_kind) in self.dir.typed_entries(path)? {
             let file = format!("{path}/{name}");
-            if kind == FileType::Directory {
-                self.label_roots(&file, roots)?;
+            if file_kind == FileType::Directory {
+                self.label_roots(&file, kind, roots)?;
             } else if let Some(id) = self.dir.read_id(&file)? {
-                roots.push(Ref::Object(id));
+                roots.push(kind(id));
             }
         }
         Ok(())
@@ -662,8 +668,9 @@ impl State {
     /// [`State::roots`] without the labels in the files `dropped`.
     fn roots_without(&self, dropped: &[String]) -> Result<Vec<Ref>> {
         let mut roots = Vec::new();
-        self.label_roots("packages", &mut roots)?;
-        self.label_roots("keyrings", &mut roots)?;
+        self.label_roots("packages", Ref::Object, &mut roots)?;
+        self.label_roots("keyrings", Ref::Object, &mut roots)?;
+        self.label_roots("downloads", Ref::Blob, &mut roots)?;
         for name in self.dir.list_dir("synthetic")? {
             let file = format!("synthetic/{name}");
             let spec =
@@ -739,44 +746,6 @@ pub fn init_local(store: &Path, state: &Path) -> Result<(Store, State)> {
     let state = State::init_path(state, server.id())?;
     let store = Store::local(std::sync::Arc::new(server), &state.owner())?;
     Ok((store, state))
-}
-
-/// An unnamed file being written in the state's `tmp/` directory; freed
-/// when dropped unless saved.
-pub struct TmpFile<'a> {
-    state: &'a State,
-    file: File,
-}
-
-impl TmpFile<'_> {
-    pub fn file(&mut self) -> &mut File {
-        &mut self.file
-    }
-
-    /// Save the file as `downloads/<repo>/<name>`, replacing any file
-    /// there. Returns the open file.
-    pub fn save_download(self, repo: &str, name: &str) -> Result<File> {
-        let dest = download_path(repo, name)?;
-        let dir = &self.state.dir;
-        dir::sync_unnamed(&self.file).with_context(|| format!("writing {dest}"))?;
-        self.state.mkdir_repo("downloads", repo)?;
-        // Linking doesn't replace, so remove the old file first. A
-        // concurrent save of the same download can link in between; then
-        // replace that one.
-        loop {
-            dir::remove_file(dir.fd(), &dest)?;
-            match dir.link(&self.file, &dest) {
-                Ok(()) => return Ok(self.file),
-                Err(Errno::EXIST) => {}
-                Err(e) => return Err(e).with_context(|| format!("linking download to {dest}")),
-            }
-        }
-    }
-
-    /// Write `data` to the file.
-    pub fn write_all(&mut self, data: &[u8]) -> std::io::Result<()> {
-        self.file.write_all(data)
-    }
 }
 
 #[cfg(test)]

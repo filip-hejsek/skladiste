@@ -1,4 +1,4 @@
-use std::io::{Read, Seek};
+use std::io::Read;
 
 use super::*;
 use crate::manifest::Package;
@@ -209,32 +209,59 @@ fn repos_and_syncs() {
 }
 
 #[test]
-fn downloads_replace_earlier_ones() {
+fn downloads_are_labels() {
     let dir = tempfile::tempdir().unwrap();
-    let (_store, state) = setup(dir.path());
-    // Dropped unsaved: leaves nothing.
-    state.tmp_file().unwrap().write_all(b"x").unwrap();
+    let (store, state) = setup(dir.path());
+    assert_eq!(state.downloads("@arch/core").unwrap(), [""; 0]);
     for content in [&b"old"[..], b"new"] {
-        let mut tmp = state.tmp_file().unwrap();
-        tmp.write_all(content).unwrap();
-        let mut file = tmp.save_download("@arch/core", "a.pkg").unwrap();
-        file.rewind().unwrap();
+        let blob = store.add_bytes(content).unwrap().hash;
+        state
+            .save_download(&store, "@arch/core", "a.pkg", &blob)
+            .unwrap();
+        let mut file = state
+            .open_download(&store, "@arch/core", "a.pkg")
+            .unwrap()
+            .unwrap();
         let mut read = Vec::new();
         file.read_to_end(&mut read).unwrap();
         assert_eq!(read, content);
     }
-    let saved = std::fs::read(dir.path().join("state/downloads/@arch/core/a.pkg")).unwrap();
-    assert_eq!(saved, b"new");
-    assert!(tmp_is_empty(&dir.path().join("state")));
-    assert_eq!(state.downloads("@arch/extra").unwrap(), [""; 0]);
-    let tmp = state.tmp_file().unwrap();
-    tmp.save_download("@arch/core", "a.pkg.sig").unwrap();
+    let new = store.add_bytes(b"new").unwrap().hash;
+    assert_eq!(state.download("@arch/core", "a.pkg").unwrap(), Some(new));
+    let sig = store.add_bytes(b"sig").unwrap().hash;
+    state
+        .save_download(&store, "@arch/core", "a.pkg.sig", &sig)
+        .unwrap();
     assert_eq!(
         state.downloads("@arch/core").unwrap(),
         ["a.pkg", "a.pkg.sig"]
+    );
+    let mut roots = state.roots().unwrap();
+    roots.sort_by_key(|r| r.hash());
+    let mut expected = vec![Ref::Blob(new), Ref::Blob(sig)];
+    expected.sort_by_key(|r| r.hash());
+    assert_eq!(roots, expected);
+    // A download's blob must be in the store.
+    let missing = crate::store::hash_reader(&b"missing"[..]).unwrap();
+    assert!(
+        state
+            .save_download(&store, "@arch/core", "b.pkg", &missing)
+            .is_err()
+    );
+    assert!(
+        state
+            .save_download(&store, "@arch/core", "../x", &new)
+            .is_err()
     );
     assert!(state.remove_download("@arch/core", "a.pkg").unwrap());
     assert!(!state.remove_download("@arch/core", "a.pkg").unwrap());
     assert!(state.remove_download("@arch/core", "../x").is_err());
     assert_eq!(state.downloads("@arch/core").unwrap(), ["a.pkg.sig"]);
+    assert!(
+        state
+            .open_download(&store, "@arch/core", "a.pkg")
+            .unwrap()
+            .is_none()
+    );
+    assert!(tmp_is_empty(&dir.path().join("state")));
 }

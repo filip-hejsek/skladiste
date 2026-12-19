@@ -181,13 +181,17 @@ pub struct Batch<'a> {
 
 impl Batch<'_> {
     /// Stream a blob of `size` bytes from `content`, which must yield
-    /// exactly that many. If it doesn't, or fails, the batch is dropped
-    /// (`ABORT`) and later blobs fail.
-    pub fn add_blob(&mut self, size: u64, content: &mut dyn Read) -> Result<BlobId> {
+    /// exactly that many; with `sha256`, indexed by its SHA-256. If it
+    /// doesn't, or fails, the batch is dropped (`ABORT`) and later blobs
+    /// fail.
+    pub fn add_blob(&mut self, size: u64, content: &mut dyn Read, sha256: bool) -> Result<BlobId> {
         let conn = self.conn.as_mut().context("the batch failed earlier")?;
         let w = &mut conn.writer;
         let result = (|| -> Result<()> {
-            protocol::write_frame(w, BEGIN, &size.to_le_bytes())?;
+            let mut begin = [0u8; 9];
+            begin[..8].copy_from_slice(&size.to_le_bytes());
+            begin[8] = if sha256 { SHA256 } else { 0 };
+            protocol::write_frame(w, BEGIN, &begin)?;
             let mut left = size;
             while left > 0 {
                 let want = self
